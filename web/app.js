@@ -35,6 +35,27 @@
     const hm = pad(d.getHours()) + ':' + pad(d.getMinutes()) + (withSec ? ':' + pad(d.getSeconds()) : '');
     return sameDay ? hm : (pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm);
   }
+  // 任务台账时间: 一律完整年月日时分秒, 不省略日期(飞哥要求).
+  function fmtDateTime(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts * 1000);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' '
+      + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  // canonical status -> 中文徽章; tone 对应 CSS 语义色.
+  const STATUS_META = {
+    succeeded: { label: '成功', tone: 'ok' },
+    failed: { label: '失败', tone: 'bad' },
+    running: { label: '运行中', tone: 'warn' },
+    queued: { label: '排队中', tone: 'mute' },
+    cancelled: { label: '已取消', tone: 'mute' },
+    expired: { label: '已过期', tone: 'mute' },
+    submitted: { label: '已提交', tone: 'mute' },
+  };
+  function statusPill(status) {
+    const m = STATUS_META[status] || { label: esc(String(status || '未知')), tone: 'mute' };
+    return `<span class="pill ${m.tone}"><span class="dot"></span>${m.label}</span>`;
+  }
   function rel(ts) {
     if (!ts) return '—';
     const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
@@ -349,20 +370,36 @@
     const items = d.recent;
     $('#view').innerHTML = `
       <div class="alertbar"><span class="dot"></span><span class="text">
-        任务台账只存在于本进程内存（用于按 id 回填模型名/创建时间），服务重启后归零；任务本身在 Runware 侧按 taskUUID 保留。
+        任务台账只存在于本进程内存（记录创建时间/真实状态/上游返回原文），服务重启后归零；任务本体在 Runware 侧按 taskUUID 保留。状态由提交后首次轮询、手动查询或 webhook 回写更新。
       </span></div>
       <div class="box">
         <header><h3>提交记录<span class="hint">共 ${num(d.counters.trackedJobs)} 条台账</span></h3>
-          <span class="grow"></span><button class="btn xs" data-act="goto-playground">新建任务</button></header>
+          <span class="grow"></span><button class="btn xs" data-act="refresh">刷新状态</button>
+          <button class="btn xs" data-act="goto-playground">新建任务</button></header>
         ${items.length ? `<div class="table-wrap"><table class="tbl">
-          <thead><tr><th>时间</th><th>模型</th><th>任务 id</th><th>状态</th><th></th></tr></thead>
-          <tbody>${items.map((t) => `<tr>
-            <td class="nowrap num">${fmtTime(t.created_at, true)}</td>
+          <thead><tr><th>创建时间</th><th>模型</th><th>任务 id</th><th>状态</th><th>来源</th><th></th></tr></thead>
+          <tbody>${items.map((t) => {
+            const detail = {
+              状态: t.status, 来源: t.source,
+              创建时间: fmtDateTime(t.created_at), 更新时间: fmtDateTime(t.updated_at),
+              提交响应: t.submit_upstream, 最近上游返回: t.last_upstream,
+              canonical结果: t.last_result, 错误: t.last_error,
+            };
+            const detailJson = esc(JSON.stringify(detail, null, 2));
+            return `<tr>
+            <td class="nowrap num">${fmtDateTime(t.created_at)}</td>
             <td class="nowrap">${esc(t.model)}</td>
             <td><code title="${esc(t.id)}">${esc(t.id.slice(0, 8))}…</code></td>
-            <td><span class="pill mute"><span class="dot"></span>已提交</span></td>
-            <td class="nowrap"><button class="btn xs" data-act="task-query" data-id="${esc(t.id)}">查询</button></td>
-          </tr>`).join('')}</tbody></table></div>`
+            <td>${statusPill(t.status)}</td>
+            <td class="nowrap"><span class="tag">${esc(t.source || 'submit')}</span></td>
+            <td class="nowrap">
+              ${t.has_detail ? `<button class="btn xs" data-act="task-detail" data-detail="${detailJson}">详情</button>` : ''}
+              <button class="btn xs" data-act="task-query" data-id="${esc(t.id)}">查询</button>
+            </td>
+          </tr><tr class="detail-row" data-detail-for="${esc(t.id)}" hidden>
+            <td colspan="6"><pre class="code" style="max-height:340px">${detailJson}</pre></td>
+          </tr>`;
+          }).join('')}</tbody></table></div>`
           : empty('还没有提交记录', '在「转换预览」里提交一条真实生成任务后出现（会计费）。')}
       </div>`;
   }
@@ -598,6 +635,15 @@
     else if (act === 'task-query') {
       location.hash = '#playground';
       setTimeout(() => { const qi = $('#queryId'); if (qi) { qi.value = btn.dataset.id; S.taskId = btn.dataset.id; } }, 50);
+    }
+    else if (act === 'task-detail') {
+      // 详情行已经内嵌在 DOM, 点一下切换显示, 不再额外请求.
+      const tr = btn.closest('tr');
+      const next = tr ? tr.nextElementSibling : null;
+      if (next && next.classList.contains('detail-row')) {
+        next.hidden = !next.hidden;
+        btn.textContent = next.hidden ? '详情' : '收起';
+      }
     }
     else if (act === 'copy-result') copyText(JSON.stringify(S.lastResult, null, 2));
     else if (act === 'copy-curl') copyText(curlSample());

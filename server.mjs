@@ -25,7 +25,8 @@ import {
 } from './convert.mjs';
 
 const PORT = Number(process.env.PORT) || 3000;
-const UPSTREAM = 'https://api.runware.ai/v1';
+// 默认真实上游; UPSTREAM_URL 仅供本地 mock 测试覆盖, 生产 env 不设则为官方地址.
+const UPSTREAM = String(process.env.UPSTREAM_URL || 'https://api.runware.ai/v1').trim();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = '1.2.0';
 const WEB_DIR = path.join(__dirname, 'web');
@@ -51,8 +52,10 @@ const MODEL_CATALOG = [
 const SERVICE_API_KEY = String(process.env.SERVICE_API_KEY || '').trim();
 const UPSTREAM_KEY = String(process.env.RUNWARE_API_KEY || '').trim();
 
-// 任务台账: id -> { createdAt, clientModelName }. 仅内存; 沙盒重启后客户端仍可用同一 id 查
-// (Runware 侧按 taskUUID 保留), 缺失时用默认 ctx, 不编造.
+// 任务台账: id -> 完整记录(创建时间/真实状态/上游返回原文). 仅内存; 服务重启归零.
+// 上游侧按 taskUUID 保留, 本台账缺失时 ctxFor 用默认, 不编造历史.
+// 记录结构: { createdAt, updatedAt, clientModelName, status, source, submitUpstream,
+//             lastUpstream, lastResult, lastError } —— 上游原文经 scrubSecrets 脱敏后保存.
 const jobs = new Map();
 const webhookLog = new Map();
 
@@ -60,6 +63,24 @@ const webhookLog = new Map();
 const counters = { submitted: 0, submitFailed: 0, queries: 0, webhooks: 0, startedAt: nowSec() };
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
+
+// 脱敏: 任何已知 key 字面量替换成 ***, 防止上游原文里意外夹带密钥被面板回显.
+function scrubSecrets(value) {
+  const secrets = [SERVICE_API_KEY, UPSTREAM_KEY].filter((s) => s && s.length >= 6);
+  if (!secrets.length) return value;
+  let text;
+  try { text = JSON.stringify(value); } catch { return '[unserializable]'; }
+  for (const s of secrets) text = text.split(s).join('***');
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+// 更新台账记录(合并写, 自动打 updatedAt). status 用 canonical: queued/running/succeeded/failed/cancelled/expired,
+// submit 阶段失败记 'failed'; 'submitted' 仅表示已受理尚未观测, 由首次 poll 立刻推进.
+function touchJob(id, patch) {
+  const prev = jobs.get(id);
+  if (!prev) return;
+  jobs.set(id, { ...prev, ...patch, updatedAt: nowSec() });
+}
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -170,6 +191,21 @@ async function handlePreview(req, res) {
   }
 }
 
+// 后台刷新单个 job 状态: poll 上游并回写 canonical task + 上游原文. getResponse 不计费.
+async function refreshJobOnce(id, key) {
+  const ctx = ctxFor(id);
+  const { httpStatus, payload } = await callUpstream([{ taskType: 'getResponse', taskUUID: id }], key);
+  const taskObj = fromPollResponse(payload, ctx);
+  touchJob(id, {
+    status: taskObj.status,
+    source: 'poll',
+    lastUpstream: scrubSecrets({ httpStatus, payload }),
+    lastResult: scrubSecrets(taskObj),
+    lastError: taskObj.error ? scrubSecrets(taskObj.error) : null,
+  });
+  return taskObj;
+}
+
 async function handleCreate(req, res) {
   const auth = clientAuth(req);
   if (!auth.ok) return authError(res, auth);
@@ -206,7 +242,12 @@ async function handleCreate(req, res) {
     includeCost: true,
   };
 
-  jobs.set(id, { createdAt: nowSec(), clientModelName: String(body.model || 'seedance-2-5') });
+  jobs.set(id, {
+    createdAt: nowSec(), updatedAt: nowSec(),
+    clientModelName: String(body.model || 'seedance-2-5'),
+    status: 'submitted', source: 'submit',
+    submitUpstream: null, lastUpstream: null, lastResult: null, lastError: null,
+  });
 
   const { httpStatus, payload } = await callUpstream([task], key);
   // 上游信封闸门: 必须有 data[]/errors[] 之一; 否则是鉴权/网关错误, 不能当受理成功.
@@ -221,9 +262,21 @@ async function handleCreate(req, res) {
           { code: 'BAD_ENVELOPE', message: payload?.error?.message || payload?.message || `upstream HTTP ${httpStatus}` },
           'submit', httpStatus,
         );
+    touchJob(id, {
+      status: 'failed', source: 'submit',
+      submitUpstream: scrubSecrets({ httpStatus, payload }),
+      lastUpstream: scrubSecrets({ httpStatus, payload }),
+      lastError: scrubSecrets(err),
+    });
     return json(res, httpCodeForError(err.code), { error: err });
   }
   counters.submitted++;
+  touchJob(id, {
+    submitUpstream: scrubSecrets({ httpStatus, payload }),
+    lastUpstream: scrubSecrets({ httpStatus, payload }),
+  });
+  // 提交成功后后台主动 poll 一次, 让任务中心立刻显示真实状态而非"已提交"(getResponse 不计费).
+  refreshJobOnce(id, key).catch(() => {});
   return json(res, 200, { ...toCreateResponse(id), warnings: converted.warnings });
 }
 
@@ -252,6 +305,13 @@ async function handleQuery(req, res, id) {
   }
   counters.queries++;
   const taskObj = fromPollResponse(payload, ctx);
+  touchJob(id, {
+    status: taskObj.status,
+    source: 'query',
+    lastUpstream: scrubSecrets({ httpStatus, payload }),
+    lastResult: scrubSecrets(taskObj),
+    lastError: taskObj.error ? scrubSecrets(taskObj.error) : null,
+  });
   return json(res, 200, taskObj);
 }
 
@@ -266,6 +326,15 @@ function handleWebhook(req, res) {
       const prev = webhookLog.get(d.taskUUID);
       const status = d.status || 'success';
       if (!prev || prev.status !== 'succeeded') webhookLog.set(d.taskUUID, { status, at: nowSec() });
+      // 同步回写任务台账(webhook 携带的上游原文即当前 item, 脱敏保存).
+      const canonical = status === 'success' || status === 'succeeded' ? 'succeeded'
+        : status === 'failed' || status === 'error' ? 'failed' : 'running';
+      touchJob(d.taskUUID, {
+        status: canonical, source: 'webhook',
+        lastUpstream: scrubSecrets({ payload: { data: [d] } }),
+        lastResult: scrubSecrets({ status: canonical, video_url: d.videoURL || null, raw_status: status }),
+        lastError: canonical === 'failed' ? scrubSecrets({ message: d.message || d.error || 'webhook 报失败' }) : null,
+      });
     }
     return json(res, 200, { ok: true, received: items.length });
   })();
@@ -353,7 +422,14 @@ function panelOverview() {
     trend: days,
     byModel,
     recent: [...jobs.entries()].slice(-8).reverse().map(([id, j]) => ({
-      id, model: j.clientModelName, created_at: j.createdAt,
+      id, model: j.clientModelName,
+      created_at: j.createdAt, updated_at: j.updatedAt ?? j.createdAt,
+      status: j.status || 'submitted', source: j.source || 'submit',
+      has_detail: Boolean(j.submitUpstream || j.lastUpstream || j.lastResult || j.lastError),
+      submit_upstream: j.submitUpstream ?? null,
+      last_upstream: j.lastUpstream ?? null,
+      last_result: j.lastResult ?? null,
+      last_error: j.lastError ?? null,
     })),
   };
 }
