@@ -11,6 +11,8 @@
 //   POST /v1/preview                          本地纯转换预览(零成本, 不连上游)
 //   POST /v1/contents/generations/tasks       创建任务(需 X-API-Key) -> {id}
 //   GET  /v1/contents/generations/tasks/:id   查询任务(需 X-API-Key) -> canonical task
+//   POST /api/v3/contents/generations/tasks   创建任务(方舟原生路径别名, 同上 handler)
+//   GET  /api/v3/contents/generations/tasks/:id 查询任务(方舟原生路径别名)
 //   GET  /v1/tasks/:id                        查询任务别名
 //   POST /v1/webhook                          webhook 回调接收(仅记录, 幂等)
 
@@ -445,6 +447,8 @@ function panelDocs() {
     endpoints: [
       { method: 'POST', path: '/v1/contents/generations/tasks', auth: true, desc: '创建任务 (计费) → {id}', body: 'canonical 请求 (方舟 Seedance 形态)' },
       { method: 'GET', path: '/v1/contents/generations/tasks/{id}', auth: true, desc: '查询任务 → canonical task', body: '—' },
+      { method: 'POST', path: '/api/v3/contents/generations/tasks', auth: true, desc: '创建任务 (方舟原生路径别名, 同上)', body: 'canonical 请求' },
+      { method: 'GET', path: '/api/v3/contents/generations/tasks/{id}', auth: true, desc: '查询任务 (方舟原生路径别名)', body: '—' },
       { method: 'POST', path: '/v1/preview', auth: false, desc: '纯转换预览 (零成本, 不连上游)', body: 'canonical 请求' },
       { method: 'POST', path: '/v1/webhook', auth: false, desc: 'webhook 回调接收 (幂等)', body: 'Runware {data[],errors[]}' },
       { method: 'GET', path: '/health', auth: false, desc: '健康检查 + 配置布尔状态', body: '—' },
@@ -519,10 +523,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && p === '/v1/preview') return await handlePreview(req, res);
-    if (req.method === 'POST' && p === '/v1/contents/generations/tasks') return await handleCreate(req, res);
+    // 创建/查询: 方舟原生 /api/v3 与通用 /v1 双挂载, 共用同一 handler (对齐 jimeng2api).
+    if (req.method === 'POST' && (p === '/v1/contents/generations/tasks' || p === '/api/v3/contents/generations/tasks'))
+      return await handleCreate(req, res);
     if (req.method === 'POST' && p === '/v1/webhook') return await handleWebhook(req, res);
 
-    const mQuery = p.match(/^\/v1\/contents\/generations\/tasks\/([^/]+)$/);
+    const mQuery = p.match(/^\/(?:v1|api\/v3)\/contents\/generations\/tasks\/([^/]+)$/);
     const mAlias = p.match(/^\/v1\/tasks\/([^/]+)$/);
     if (req.method === 'GET' && (mQuery || mAlias))
       return await handleQuery(req, res, decodeURIComponent((mQuery || mAlias)[1]));
