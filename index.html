@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Runware → Seedance 协议网关</title>
+<script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#e6edf3; --mut:#8b949e; --acc:#F97316; --ok:#3fb950; --err:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft Yahei",sans-serif; background:var(--bg); color:var(--fg); }
+  a { color:var(--acc); }
+  .wrap { max-width:960px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:28px 0 12px; padding-left:10px; border-left:3px solid var(--acc); }
+  .sub { color:var(--mut); margin:0 0 24px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px 20px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  label { color:var(--mut); font-size:12px; display:block; margin-bottom:6px; }
+  input, textarea, select { width:100%; background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:10px 12px; font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
+  textarea { min-height:220px; resize:vertical; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:6px; padding:9px 16px; font-weight:600; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--fg); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  code, pre { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+  pre { background:#0d1117; border:1px solid var(--line); border-radius:6px; padding:12px 14px; overflow:auto; white-space:pre-wrap; word-break:break-all; font-size:12px; max-height:320px; }
+  .tag { display:inline-block; font-size:11px; padding:2px 8px; border-radius:20px; border:1px solid var(--line); color:var(--mut); margin-left:6px; }
+  .tag.ok { color:var(--ok); border-color:var(--ok); }
+  .tag.err { color:var(--err); border-color:var(--err); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .hint { color:var(--mut); font-size:12px; }
+  .gate { max-width:460px; margin:80px auto; text-align:center; }
+  .gate input { margin:12px 0; }
+  ul { padding-left:20px; } li { margin:4px 0; }
+  @media(max-width:720px){ .grid{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Runware → Seedance 协议网关 <span class="tag" id="ver">v—</span></h1>
+  <p class="sub">对外说方舟 Seedance 协议，内部转成 Runware <code>videoInference</code>。中转模式：填服务 key，上游 key 由服务端持有，客户端不接触。</p>
+
+  <div class="card" id="gate">
+    <label>服务 API Key（X-API-Key，服务端配置；上游 Runware key 由服务端持有）</label>
+    <input type="password" id="key" placeholder="粘贴服务 API Key" autocomplete="off" />
+    <div class="row"><button onclick="enter()">进入控制台</button><span class="hint">校验通过后进入；「转换预览」无需 key（零成本、不连上游）</span></div>
+    <div class="hint" id="loginErr" style="color:#e5484d;margin-top:6px"></div>
+  </div>
+
+  <div id="console" style="display:none">
+    <div class="card">
+      <strong>端点</strong>
+      <ul>
+        <li><code>POST /v1/contents/generations/tasks</code> 创建任务 → 回 <code>{id}</code></li>
+        <li><code>GET /v1/contents/generations/tasks/{id}</code> 查询任务 → canonical task</li>
+        <li><code>POST /v1/preview</code> 纯转换预览（零成本）</li>
+        <li><code>GET /health</code> 健康检查</li>
+      </ul>
+      <p class="hint">鉴权头：<code>X-API-Key: &lt;SERVICE_API_KEY&gt;</code>（上游 key 由服务端 env 持有，不经过客户端）<br />
+      服务端域名直连，无需 sharecode。</p>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <strong>① 方舟 Seedance 请求（canonical）</strong>
+        <div class="row" style="margin:8px 0">
+          <button onclick="loadSample('t2v')">文生视频</button>
+          <button onclick="loadSample('i2v')">首帧生视频</button>
+          <button onclick="loadSample('edit')">视频编辑</button>
+        </div>
+        <div class="row" style="margin:8px 0">
+          <button onclick="loadSample('mm_t2v')">H3 Lite 文生视频</button>
+          <button onclick="loadSample('mm_ff')">H3 Lite 首尾帧</button>
+          <button onclick="loadSample('mm_omni')">H3 Lite 全模态</button>
+        </div>
+        <textarea id="req" rows="18" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button onclick="preview()">转换预览（零成本）</button>
+          <button onclick="submitTask()" style="background:#c2410c">提交任务（会计费）</button>
+        </div>
+      </div>
+      <div class="card">
+        <strong>② 结果</strong>
+        <div class="row" style="margin:8px 0">
+          <input id="taskId" placeholder="任务 id（查询用）" style="flex:1" />
+          <button onclick="queryTask()">查询</button>
+        </div>
+        <pre id="out" style="white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:520px;overflow:auto">—</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let apiKey = '';
+const samples = {
+  t2v: { model:'seedance-2-5', content:[{type:'text',text:'一只橘猫在阳光下的窗台上打盹，镜头缓慢推进'}], resolution:'720p', ratio:'16:9', duration:5, generate_audio:true },
+  i2v: { model:'seedance-2-5', content:[{type:'text',text:'让这张图片动起来，微微摇头'}, {type:'image_url',image_url:{url:'https://example.com/cat.png'},role:'first_frame'}], resolution:'720p', duration:5 },
+  edit: { model:'seedance-2-5', content:[{type:'text',text:'把视频里的猫换成一只狗'}, {type:'video_url',video_url:{url:'https://example.com/src.mp4'},role:'reference_video'}], omni_reference_task_type:'edit', resolution:'720p' },
+  mm_t2v: { model:'minimax-h3-lite', content:[{type:'text',text:'a cinematic slow-motion shot of the ocean at sunrise, camera gently pushing in'}], resolution:'480p', duration:5 },
+  mm_ff: { model:'minimax-h3-lite', content:[{type:'text',text:'transition smoothly between the two frames'}, {type:'image_url',image_url:{url:'https://example.com/first.png'},role:'first_frame'}, {type:'image_url',image_url:{url:'https://example.com/last.png'},role:'last_frame'}], resolution:'768p', duration:8 },
+  mm_omni: { model:'minimax-h3-lite', content:[{type:'text',text:'use <Picture 1> as identity, <Video 1> for performance, <Audio 1> as dialogue with lip sync'}, {type:'image_url',image_url:{url:'https://example.com/face.png'},role:'reference_image'}, {type:'video_url',video_url:{url:'https://example.com/perf.mp4'},role:'reference_video'}, {type:'audio_url',audio_url:{url:'https://example.com/voice.mp3'},role:'reference_audio'}], resolution:'480p', duration:8 }
+};
+fetch('/health').then(r=>r.json()).then(j=>{ $('ver').textContent = j.version || 'v—'; }).catch(()=>{});
+async function enter(){
+  const k = $('key').value.trim();
+  $('loginErr').textContent = '';
+  if(!k){ $('loginErr').textContent='请输入服务 API Key'; return; }
+  const r = await fetch(url('/v1/verify'), {headers:{'X-API-Key':k}});
+  if(!r.ok){ $('loginErr').textContent='服务 API Key 无效或服务端未配置鉴权'; return; }
+  apiKey = k; $('gate').style.display='none'; $('console').style.display='block'; loadSample('t2v');
+}
+function loadSample(k){ $('req').value = JSON.stringify(samples[k], null, 2); }
+function parseReq(){ try { return JSON.parse($('req').value); } catch(e){ $('out').textContent='请求 JSON 解析失败: '+e.message; return null; } }
+function show(r, data){ $('out').innerHTML = '<span class="tag '+(r.ok?'ok':'err')+'">'+(r.ok?'OK '+r.status:'ERR '+r.status)+'</span>\n'+JSON.stringify(data,null,2); }
+const SC = new URLSearchParams(location.search).get('sharecode') || '';
+function url(p){ return SC ? (p + (p.includes('?')?'&':'?') + 'sharecode=' + encodeURIComponent(SC)) : p; }
+async function api(path, opts){ const r = await fetch(url(path), opts); let d; try{ d=await r.json(); }catch{ d={raw:await r.text()}; } return {ok:r.ok,status:r.status,data:d}; }
+async function preview(){ const body=parseReq(); if(!body) return; const r=await api('/v1/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); show(r,r.data); }
+async function submitTask(){
+  const body=parseReq(); if(!body) return;
+  if(!apiKey){ $('out').textContent='请先在顶部填入服务 API Key（提交会真实计费）'; return; }
+  if(!confirm('确认提交真实生成任务？这会产生 Runware 费用。')) return;
+  const r=await api('/v1/contents/generations/tasks',{method:'POST',headers:{'Content-Type':'application/json','X-API-Key':apiKey},body:JSON.stringify(body)});
+  show(r,r.data); if(r.data && r.data.id) $('taskId').value=r.data.id;
+}
+async function queryTask(){
+  const id=$('taskId').value.trim(); if(!id){ $('out').textContent='请填任务 id'; return; }
+  if(!apiKey){ $('out').textContent='请填入服务 API Key'; return; }
+  const r=await api('/v1/contents/generations/tasks/'+encodeURIComponent(id),{headers:{'X-API-Key':apiKey}});
+  show(r,r.data);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,362 @@
+// Runware <-> 方舟 Seedance 协议转换层 (纯 JS 版, 供在线服务使用).
+// 与 src/convert.ts 行为一致; server/ 用 .mjs 是为了不依赖沙盒的 TS 运行时版本.
+// 纪律: 差异只在映射层; 默认值不主动下发; 删除优于留空; usage 不许伪造; 产物闸门必过.
+
+export const RUNWARE_SEEDANCE = 'bytedance:seedance@2.5';
+
+// canonical model 名 → Runware AIR ID. 未命中即拒绝, 不猜、不静默改回默认.
+export const MODEL_ALIASES = {
+  'seedance-2-5': 'bytedance:seedance@2.5',
+  'bytedance:seedance@2.5': 'bytedance:seedance@2.5',
+  'minimax-h3-lite': 'minimax:h3@lite',
+  'minimax:h3@lite': 'minimax:h3@lite',
+  'minimax-h3': 'minimax:h3@0',
+  'minimax:h3@0': 'minimax:h3@0',
+};
+
+// 各模型族上限与能力, 按各自官方文档; 不搞一刀切.
+const MODEL_LIMITS = {
+  seedance: { family: 'seedance', images: 30, videos: 10, audios: 10, durMax: 30,
+              resolutions: ['480p', '720p', '1080p', '4k'], audioSetting: true, operation: true },
+  minimax:  { family: 'minimax', images: 9, videos: 6, audios: 3, durMax: 15,
+              resolutions: ['480p', '768p'], audioSetting: false, operation: false },
+};
+
+export function resolveModel(name) {
+  const key = String(name || '').trim();
+  const air = MODEL_ALIASES[key];
+  if (!air)
+    throw new ConvertReject('InvalidParameter.Model', 'model',
+      `未知模型 ${key || '(空)'}; 可选: ${Object.keys(MODEL_ALIASES).join(', ')}`);
+  return { air, limits: MODEL_LIMITS[air.startsWith('minimax:') ? 'minimax' : 'seedance'] };
+}
+
+const RES_TO_WH = {
+  '480p': [854, 480],
+  '720p': [1280, 720],
+  '768p': [1344, 768],
+  '1080p': [1920, 1080],
+  '4k': [3840, 2160],
+};
+
+const RATIO_TO_WH = {
+  '21:9': [21, 9],
+  '16:9': [16, 9],
+  '4:3': [4, 3],
+  '1:1': [1, 1],
+  '3:4': [3, 4],
+  '9:16': [9, 16],
+};
+
+export class ConvertReject extends Error {
+  constructor(code, param, message) {
+    super(message);
+    this.name = 'ConvertReject';
+    this.code = code;
+    this.param = param;
+  }
+}
+
+/** 参数双载体归一: 从 text 项尾部剥离 --rs/--rt/--dur 等后缀 (§3.2). */
+function foldPromptSuffixes(content, warnings) {
+  const suffixMap = {
+    '--rs': 'resolution', '--resolution': 'resolution',
+    '--rt': 'ratio', '--ratio': 'ratio',
+    '--dur': 'duration', '--duration': 'duration',
+  };
+  return content.map((item) => {
+    if (item.type !== 'text') return item;
+    let text = item.text;
+    const found = [];
+    for (;;) {
+      const m = text.match(/\s+--([a-z]+)\s+(\S+)\s*$/i);
+      if (!m) break;
+      const key = `--${m[1].toLowerCase()}`;
+      if (!(key in suffixMap)) break;
+      found.unshift(`${key} ${m[2]}`);
+      text = text.slice(0, m.index);
+    }
+    if (found.length) warnings.push(`剥离 prompt 后缀并忽略(强校验优先): ${found.join(', ')}`);
+    return { type: 'text', text: text.trimEnd() };
+  });
+}
+
+/** ①+② canonical 请求 → Runware videoInference 任务 (纯函数). */
+export function toRunware(req) {
+  const warnings = [];
+
+  if (!req || typeof req !== 'object') throw new ConvertReject('invalid_request', '', 'body 不是对象');
+  const rawContent = req.content;
+  if (!Array.isArray(rawContent) || rawContent.length === 0)
+    throw new ConvertReject('MissingParameter', 'content', 'content 缺失或为空');
+
+  const content = foldPromptSuffixes(rawContent, warnings).filter(
+    (c) => !(c.type === 'text' && c.text.trim() === ''),
+  );
+  if (content.length === 0)
+    throw new ConvertReject('MissingParameter', 'content', 'content 归一化后为空');
+
+  if (!req.model || !String(req.model).trim())
+    throw new ConvertReject('MissingParameter', 'model', 'model 缺失或空白');
+  const { air: model, limits } = resolveModel(req.model);
+
+  const hasFrame = content.some(
+    (c) => c.type === 'image_url' && (c.role === 'first_frame' || c.role === 'last_frame'),
+  );
+  const hasRef = content.some(
+    (c) => c.type !== 'text' && c.type !== 'draft_task' && typeof c.role === 'string' && c.role.startsWith('reference_'),
+  );
+  if (hasFrame && hasRef)
+    throw new ConvertReject(
+      'InvalidParameter.TaskTypeConstraint', 'content[].role', '首帧/首尾帧与全模态参考不可混用',
+    );
+
+  const omni = req.omni_reference_task_type;
+  if (omni === 'auto') warnings.push('omni=auto → 不下发 settings.operation (由 prompt 判定)');
+
+  if (omni === 'edit' || omni === 'extend') {
+    const hasVideo = content.some((c) => c.type === 'video_url');
+    if (!hasVideo)
+      throw new ConvertReject(
+        'InvalidParameter.TaskTypeConstraint', 'omni_reference_task_type', `${omni} 必须提供 reference_video`,
+      );
+  }
+
+  let positivePrompt = content
+    .filter((c) => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n');
+  if (positivePrompt.length < 2 && !content.some((c) => c.type === 'draft_task')) {
+    if (content.some((c) => c.type !== 'text')) {
+      positivePrompt = 'animate the provided media';
+      warnings.push('canonical 无文本但 Runware positivePrompt 必填 → 补最小占位 prompt (B 级有损)');
+    } else {
+      throw new ConvertReject('InvalidParameter', 'positivePrompt', 'positivePrompt 长度须 >= 2');
+    }
+  }
+
+  const inputs = {};
+  const images = content.filter((c) => c.type === 'image_url');
+  const frameImages = [];
+  const referenceImages = [];
+  for (const img of images) {
+    if (img.role === 'first_frame') frameImages.push({ image: img.image_url.url, frame: 'first' });
+    else if (img.role === 'last_frame') frameImages.push({ image: img.image_url.url, frame: 'last' });
+    else if (img.role === 'reference_image' || img.role === undefined) referenceImages.push(img.image_url.url);
+  }
+  if (frameImages.length > 2)
+    throw new ConvertReject('InvalidParameter', 'content[].role', 'frameImages 最多 2 张(first/last)');
+  if (referenceImages.length > limits.images)
+    throw new ConvertReject('InvalidParameter', 'content[]', `referenceImages 上限 ${limits.images} (${model})`);
+  if (frameImages.length && referenceImages.length)
+    throw new ConvertReject('InvalidParameter.TaskTypeConstraint', 'content[].role', '首帧与参考图不可混用');
+  if (frameImages.length) inputs.frameImages = frameImages;
+  if (referenceImages.length) inputs.referenceImages = referenceImages;
+
+  const videos = content.filter((c) => c.type === 'video_url');
+  if (videos.length > limits.videos)
+    throw new ConvertReject('InvalidParameter', 'content[]', `referenceVideos 上限 ${limits.videos} (${model})`);
+  if ((omni === 'edit' || omni === 'extend') && videos.length) {
+    inputs.video = videos[0].video_url.url;
+    if (videos.length > 1) warnings.push('edit/extend 只用第 1 个 reference_video 作为 inputs.video, 其余忽略');
+  } else if (videos.length) {
+    inputs.referenceVideos = videos.map((v) => v.video_url.url);
+  }
+
+  const audios = content.filter((c) => c.type === 'audio_url');
+  if (audios.length > limits.audios)
+    throw new ConvertReject('InvalidParameter', 'content[]', `referenceAudios 上限 ${limits.audios} (${model})`);
+  if (audios.length) inputs.referenceAudios = audios.map((a) => a.audio_url.url);
+
+  const drafts = content.filter((c) => c.type === 'draft_task');
+  if (drafts.length) inputs.draftId = drafts[0].draft_task.id;
+  if (drafts.length > 1) warnings.push('draft_task 只取第 1 个');
+
+  let width;
+  let height;
+  if (req.ratio && req.ratio !== 'adaptive' && !hasFrame && !(omni === 'edit' || omni === 'extend')) {
+    const res = req.resolution ?? '720p';
+    const base = RES_TO_WH[res] ?? RES_TO_WH['720p'];
+    const ar = RATIO_TO_WH[req.ratio];
+    if (!ar) throw new ConvertReject('InvalidParameter', 'ratio', `未知 ratio: ${req.ratio}`);
+    const scale = Math.min(base[0] / ar[0], base[1] / ar[1]);
+    width = Math.round((ar[0] * scale) / 2) * 2;
+    height = Math.round((ar[1] * scale) / 2) * 2;
+    warnings.push(`canonical ratio=${req.ratio} → Runware width/height=${width}x${height} (有损换算 B 级)`);
+  } else if (req.ratio) {
+    warnings.push(`ratio=${req.ratio} 在该场景不适用, 已丢弃, 由上游跟随素材比例`);
+  }
+
+  let duration;
+  if (req.duration !== undefined) {
+    if (req.duration === -1) duration = 'auto';
+    else if (req.duration < 4 || req.duration > limits.durMax)
+      throw new ConvertReject('InvalidParameter', 'duration', `duration 须在 [4,${limits.durMax}] 或 -1`);
+    else duration = req.duration;
+  }
+
+  const settings = {};
+  if (req.generate_audio !== undefined) {
+    if (limits.audioSetting) settings.audio = req.generate_audio;
+    else warnings.push(`generate_audio 在 ${model} 不可映射(原生同步声音无法关闭), 已忽略`);
+  }
+  if (req.draft !== undefined) {
+    if (limits.audioSetting) settings.draft = req.draft;
+    else warnings.push(`draft 在 ${model} 不可映射, 已忽略`);
+  }
+  if (omni === 'edit' || omni === 'extend' || omni === 'reference') {
+    if (limits.operation) settings.operation = omni;
+    else warnings.push(`omni=${omni} 在 ${model} 无 operation 字段, 已忽略(改用 inputs 参考语义)`);
+  }
+
+  const extra = req.runware;
+  if (extra && typeof extra === 'object') {
+    if (extra.bitrateMode === 'standard' || extra.bitrateMode === 'high')
+      settings.bitrateMode = extra.bitrateMode;
+    if (extra.safety && typeof extra.safety === 'object')
+      warnings.push('safety 配置原样透传给 Runware (canonical 无对应字段)');
+  }
+
+  const task = {
+    taskType: 'videoInference',
+    taskUUID: '',
+    model,
+    positivePrompt,
+  };
+  if (width && height) { task.width = width; task.height = height; }
+  else if (req.resolution) {
+    if (!limits.resolutions.includes(req.resolution))
+      throw new ConvertReject('InvalidParameter', 'resolution',
+        `resolution=${req.resolution} 不被 ${model} 支持; 可选: ${limits.resolutions.join(', ')}`);
+    task.resolution = req.resolution;
+  }
+  if (duration !== undefined) task.duration = duration;
+  if (Object.keys(inputs).length) task.inputs = inputs;
+  if (Object.keys(settings).length) task.settings = settings;
+  if (req.callback_url) task.webhookURL = req.callback_url;
+
+  for (const key of ['seed', 'camera_fixed', 'service_tier', 'frames', 'watermark', 'output_format']) {
+    if (req[key] !== undefined)
+      throw new ConvertReject(
+        'InvalidParameter.UnsupportedParameter', key, `canonical 字段 ${key} 在 Runware Seedance 2.5 不可映射`,
+      );
+  }
+
+  return { value: task, warnings };
+}
+
+export function toCreateResponse(taskUUID) {
+  return { id: taskUUID };
+}
+
+const RUNWARE_STATUS_MAP = {
+  processing: 'running', queued: 'queued', running: 'running',
+  success: 'succeeded', succeeded: 'succeeded', failed: 'failed',
+  cancelled: 'cancelled', expired: 'expired',
+};
+
+export function normalizeStatus(raw) {
+  if (!raw) return { status: 'running', unnormalized: false };
+  const hit = RUNWARE_STATUS_MAP[String(raw).toLowerCase()];
+  if (hit) return { status: hit, unnormalized: false };
+  return { status: 'running', unnormalized: true };
+}
+
+export function mapRunwareError(err, phase, httpStatus) {
+  const vendor = { vendor: 'runware', code: err.code, message: String(err.message ?? '').slice(0, 500) };
+  const msg = String(err.message ?? '').toLowerCase();
+
+  if (phase === 'submit') {
+    if (httpStatus === 401 || httpStatus === 403 || /auth|api key|unauthori/.test(msg))
+      return { code: 'upstream_authentication_failed', type: 'InternalServerError', message: err.message, upstream: vendor };
+    if (httpStatus === 402 || /credit|balance|quota|payment/.test(msg))
+      return { code: 'AccountOverdueError', type: 'Forbidden', message: err.message, upstream: vendor };
+    if (httpStatus === 429 || /rate.?limit|over.?cap|too many/.test(msg))
+      return { code: 'RateLimitExceeded.EndpointRPMExceeded', type: 'TooManyRequests', message: err.message, upstream: vendor };
+    if (/sensitive|nsfw|moderat|policy|blocked/.test(msg))
+      return { code: 'InputVideoSensitiveContentDetected', type: 'BadRequest', message: err.message, upstream: vendor };
+    if (/invalid|missing|must|required|unsupported|out of range/.test(msg))
+      return { code: 'InvalidParameter', type: 'BadRequest', message: err.message, param: err.parameter, upstream: vendor };
+    return { code: 'InternalServiceError', type: 'InternalServerError', message: err.message, upstream: vendor };
+  }
+
+  if (/sensitive|nsfw|moderat|policy|deepfake|privacy/.test(msg))
+    return { code: 'OutputVideoSensitiveContentDetected', type: 'BadRequest', message: err.message, upstream: vendor };
+  if (/task.?type|constraint|mismatch/.test(msg))
+    return { code: 'InvalidParameter.TaskTypeConstraint', type: 'BadRequest', message: err.message, param: err.parameter, upstream: vendor };
+  return { code: 'InternalServiceError', type: 'InternalServerError', message: err.message, upstream: vendor };
+}
+
+export function toCanonicalTask(item, err, ctx) {
+  const now = ctx.now ?? Math.floor(Date.now() / 1000);
+  const task = {
+    id: ctx.taskUUID,
+    model: ctx.clientModelName,
+    status: 'running',
+    created_at: ctx.createdAt,
+    updated_at: now,
+  };
+  task.output_format = 'mp4';
+  task.generate_audio = true;
+  task.draft = false;
+  task.priority = 0;
+
+  if (err) {
+    task.status = 'failed';
+    task.error = mapRunwareError(err, 'runtime');
+    return task;
+  }
+  if (!item) {
+    task.status = 'running';
+    return task;
+  }
+
+  const videoUrl = typeof item.videoURL === 'string' ? item.videoURL.trim() || undefined : undefined;
+  const hasArtifact = Boolean(videoUrl || item.videoBase64Data || item.videoDataURI);
+  const normalized = normalizeStatus(item.status);
+  task.status_unnormalized = normalized.unnormalized || undefined;
+
+  if (item.NSFWContent === true) {
+    task.status = 'failed';
+    task.error = {
+      code: 'OutputVideoSensitiveContentDetected', type: 'BadRequest', message: 'Runware 标记 NSFWContent=true',
+      upstream: { vendor: 'runware', code: 'NSFWContent', message: 'flagged by upstream' },
+    };
+    return task;
+  }
+
+  if (hasArtifact) {
+    task.status = 'succeeded';
+    task.content = { video_url: videoUrl ?? null };
+    task.artifact_unverified = true;
+  } else if (normalized.status === 'succeeded') {
+    if (ctx.artifactStrict) {
+      task.status = 'failed';
+      task.error = {
+        code: 'ArtifactMissing', type: 'InternalServerError',
+        message: 'Runware 报成功但无 videoURL/base64/dataURI',
+      };
+    } else {
+      task.status = 'running';
+    }
+  } else {
+    task.status = normalized.status;
+  }
+
+  task.usage = { completion_tokens: 0, total_tokens: 0, runware_cost_usd: item.cost ?? null };
+  if (item.cost === undefined) delete task.usage.runware_cost_usd;
+  if (item.outputs && item.outputs.draftId) task.draft_task_id = item.outputs.draftId;
+  return task;
+}
+
+export function toErrorEnvelope(e) {
+  return { code: e.code, type: 'BadRequest', message: e.message, param: e.param || undefined };
+}
+
+export function fromPollResponse(resp, ctx) {
+  const data = Array.isArray(resp?.data) ? resp.data : [];
+  const errors = Array.isArray(resp?.errors) ? resp.errors : [];
+  const mine = data.find((d) => d.taskUUID === ctx.taskUUID);
+  const myErr = errors.find((e) => e.taskUUID === ctx.taskUUID || !e.taskUUID);
+  return toCanonicalTask(mine, myErr, ctx);
+}

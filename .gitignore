@@ -1,0 +1,11 @@
+# 凭据永不入库
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# 运行时数据
+data/
+*.log
+node_modules/

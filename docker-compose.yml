@@ -1,0 +1,27 @@
+# 用 ghcr.io 镜像部署（推荐），key 走 .env，不进镜像。
+services:
+  runware2api:
+    image: ghcr.io/rsfree/runware2api:latest
+    container_name: runware2api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:39100:3000"
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      TZ: Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch(\"http://127.0.0.1:3000/health\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# 私有仓库拉镜像前先登录（token 不写入任何文件）：
+#   echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-username> --password-stdin

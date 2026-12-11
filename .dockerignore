@@ -1,0 +1,7 @@
+.git
+.github
+.env
+*.md
+evidence/
+requests/
+node_modules/
