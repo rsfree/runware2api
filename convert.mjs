@@ -217,6 +217,62 @@ export function toRunware(req) {
       warnings.push('safety 配置原样透传给 Runware (canonical 无对应字段)');
   }
 
+  // —— MiniMax 专属 Parameter Dependencies 对齐（官方文档四条硬依赖）——
+  // 规则3: 给了 resolution 必须配 frameImages; 纯文生视频不能用 resolution 预设, 只能 width/height.
+  // 注意: 这是 h3@lite 专属约束, seedance 不受限(纯文生视频可给 resolution), 必须按模型族限定.
+  // 飞哥实测踩坑: content 里无 role 的 image_url 被归到 referenceImages, 带 resolution 直接 400.
+  if (limits.family === 'minimax' && req.resolution && !inputs.frameImages && !hasFrame) {
+    // 分辨率合法性先校验: 降级分支绕过了 task 构造处的原校验, 非法值不能静默降级
+    if (!limits.resolutions.includes(req.resolution))
+      throw new ConvertReject('InvalidParameter', 'resolution',
+        `resolution=${req.resolution} 不被 ${model} 支持; 可选: ${limits.resolutions.join(', ')}`);
+    const rolelessImage = content.find((c) => c.type === 'image_url' && c.role === undefined);
+    if (rolelessImage) {
+      // 无 role 的单图默认按首帧处理(图生视频最常见意图), 满足 resolution 依赖
+      inputs.frameImages = [{ image: rolelessImage.image_url.url, frame: 'first' }];
+      warnings.push('上游依赖规则3: resolution 需配 frameImages, 无 role 图已按 first_frame 处理');
+      if (inputs.referenceImages && inputs.referenceImages.length) {
+        warnings.push(`上游依赖规则1: frameImages 与 referenceImages 互斥, 丢弃 ${inputs.referenceImages.length} 张参考图`);
+        delete inputs.referenceImages;
+      }
+      if (inputs.referenceVideos) {
+        warnings.push('上游依赖规则1: frameImages 与 referenceVideos 互斥, 已丢弃 referenceVideos');
+        delete inputs.referenceVideos;
+      }
+      if (inputs.referenceAudios) {
+        warnings.push('上游依赖规则1: frameImages 与 referenceAudios 互斥, 已丢弃 referenceAudios');
+        delete inputs.referenceAudios;
+      }
+      // 规则2: 给了 frameImages 就不能给 width/height, 尺寸由帧图决定
+      if (width && height) {
+        warnings.push(`上游依赖规则2: frameImages 与 width/height 互斥, 已丢弃 ${width}x${height}`);
+        width = undefined;
+        height = undefined;
+      }
+    } else if (referenceImages.length) {
+      // 显式 reference_image + resolution → 不能凭空造帧图, 给清晰报错而不是让上游 400
+      throw new ConvertReject('InvalidParameter.TaskTypeConstraint', 'resolution',
+        'reference_image 模式不支持 resolution(上游要求 resolution 必须配 frameImages); 请改用 width/height 或去掉 resolution');
+    } else {
+      // 纯文生视频 → resolution 降级为 width/height, 避免上游 400
+      const base = RES_TO_WH[req.resolution];
+      if (!base)
+        throw new ConvertReject('InvalidParameter', 'resolution',
+          `resolution=${req.resolution} 无对应尺寸且无法配 frameImages`);
+      const ar = req.ratio && req.ratio !== 'adaptive' ? RATIO_TO_WH[req.ratio] : null;
+      if (ar) {
+        const scale = Math.min(base[0] / ar[0], base[1] / ar[1]);
+        width = Math.round((ar[0] * scale) / 2) * 2;
+        height = Math.round((ar[1] * scale) / 2) * 2;
+      } else {
+        // 未指定 ratio → 直接用分辨率标称尺寸, 不按 16:9 二次缩放(768p 应得 1344x768 而非 1344x756)
+        width = base[0];
+        height = base[1];
+      }
+      warnings.push(`上游依赖规则3: 纯文生视频不支持 resolution, 已降级为 width/height=${width}x${height}`);
+    }
+  }
+
   const task = {
     taskType: 'videoInference',
     taskUUID: '',

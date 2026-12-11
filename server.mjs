@@ -27,7 +27,25 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const UPSTREAM = 'https://api.runware.ai/v1';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
+const WEB_DIR = path.join(__dirname, 'web');
+
+// 面板展示用的模型元数据(只读). 与 convert.mjs 的 MODEL_ALIASES/MODEL_LIMITS 对齐,
+// 手写一份是刻意的: 面板是"宣传面", 改能力矩阵应显式同步, 不静默跟着常量漂移.
+const MODEL_CATALOG = [
+  { key: 'seedance-2-5', name: 'Seedance 2.5', air: 'bytedance:seedance@2.5',
+    media: 'video', resolutions: ['480p', '720p', '1080p', '4k'], durMax: 30,
+    images: 30, videos: 10, audios: 10, audioSetting: true, operation: true,
+    note: '字节即梦同款；支持首尾帧、全模态参考、可关闭音频' },
+  { key: 'minimax-h3-lite', name: 'MiniMax H3 Lite', air: 'minimax:h3@lite',
+    media: 'video', resolutions: ['480p', '768p'], durMax: 15,
+    images: 9, videos: 6, audios: 3, audioSetting: false, operation: false,
+    note: '全模态轻量档；声音同步生成、不可关闭，无 operation 字段' },
+  { key: 'minimax-h3', name: 'MiniMax H3', air: 'minimax:h3@0',
+    media: 'video', resolutions: ['480p', '768p'], durMax: 15,
+    images: 9, videos: 6, audios: 3, audioSetting: false, operation: false,
+    note: '全模态标准档；声音同步生成、不可关闭，无 operation 字段' },
+];
 
 // 服务端持有的密钥 (env 注入, 不落代码/日志/证据).
 const SERVICE_API_KEY = String(process.env.SERVICE_API_KEY || '').trim();
@@ -37,6 +55,9 @@ const UPSTREAM_KEY = String(process.env.RUNWARE_API_KEY || '').trim();
 // (Runware 侧按 taskUUID 保留), 缺失时用默认 ctx, 不编造.
 const jobs = new Map();
 const webhookLog = new Map();
+
+// 运行期计数(仅内存, 服务重启归零; 面板据此显示, 绝不伪造历史).
+const counters = { submitted: 0, submitFailed: 0, queries: 0, webhooks: 0, startedAt: nowSec() };
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
 
@@ -192,6 +213,7 @@ async function handleCreate(req, res) {
   const hasEnvelope = Array.isArray(payload?.data) || Array.isArray(payload?.errors);
   const upstreamErr = Array.isArray(payload?.errors) ? payload.errors.find((e) => e.taskUUID === id || !e.taskUUID) : undefined;
   if (!hasEnvelope || upstreamErr || httpStatus >= 400) {
+    counters.submitFailed++;
     const { mapRunwareError } = await import('./convert.mjs');
     const err = upstreamErr
       ? mapRunwareError(upstreamErr, 'submit', httpStatus)
@@ -201,6 +223,7 @@ async function handleCreate(req, res) {
         );
     return json(res, httpCodeForError(err.code), { error: err });
   }
+  counters.submitted++;
   return json(res, 200, { ...toCreateResponse(id), warnings: converted.warnings });
 }
 
@@ -227,6 +250,7 @@ async function handleQuery(req, res, id) {
       return json(res, httpCodeForError(err.code), { error: err });
     }
   }
+  counters.queries++;
   const taskObj = fromPollResponse(payload, ctx);
   return json(res, 200, taskObj);
 }
@@ -236,6 +260,7 @@ function handleWebhook(req, res) {
   return (async () => {
     const body = await readBody(req);
     const items = Array.isArray(body?.data) ? body.data : [];
+    counters.webhooks += items.length;
     for (const d of items) {
       if (!d.taskUUID) continue;
       const prev = webhookLog.get(d.taskUUID);
@@ -248,15 +273,107 @@ function handleWebhook(req, res) {
 
 async function serveIndex(res) {
   try {
-    const html = await readFile(path.join(__dirname, 'index.html'), 'utf8');
+    const html = await readFile(path.join(WEB_DIR, 'index.html'), 'utf8');
     cors(res);
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end(html);
   } catch {
     cors(res);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end('<!doctype html><html><body><h1>Runware → Seedance Gateway</h1><p>index.html 缺失</p></body></html>');
+    res.end('<!doctype html><html><body><h1>Runware → Seedance Gateway</h1><p>web/index.html 缺失</p></body></html>');
   }
+}
+
+// 面板静态资源: 只放行白名单文件, 防目录穿越.
+const ASSET_TYPES = {
+  'styles.css': 'text/css; charset=utf-8',
+  'app.js': 'application/javascript; charset=utf-8',
+};
+async function serveAsset(res, name) {
+  if (!(name in ASSET_TYPES))
+    return json(res, 404, { error: { code: 'NotFound', message: `未知静态资源 ${name}` } });
+  try {
+    const buf = await readFile(path.join(WEB_DIR, name));
+    cors(res);
+    res.writeHead(200, { 'Content-Type': ASSET_TYPES[name], 'Cache-Control': 'no-cache' });
+    res.end(buf);
+  } catch {
+    return json(res, 404, { error: { code: 'NotFound', message: `静态资源缺失 ${name}` } });
+  }
+}
+
+// 面板图标: 内联 SVG, 免鉴权.
+function serveFavicon(res) {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#4a6ae8"/><path d="M7 21.5l5-11 3.2 7 3.2-7 5 11h-3.2l-1.6-3.8h-2.2l-1.6 3.8H10z" fill="#fff"/><circle cx="25" cy="10" r="2.2" fill="#7de2b8"/></svg>';
+  cors(res);
+  res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+  res.end(svg);
+}
+
+// -------------------------------------------------------- 面板 API (需 X-API-Key)
+// 面板统一用 X-API-Key(与 API 同口径), 前端存 localStorage, 每次请求带上.
+function panelAuth(req, res) {
+  const auth = clientAuth(req);
+  if (!auth.ok) { authError(res, auth); return false; }
+  return true;
+}
+
+function panelOverview() {
+  const jobList = [...jobs.values()];
+  const byModel = {};
+  for (const j of jobList) byModel[j.clientModelName] = (byModel[j.clientModelName] || 0) + 1;
+  // 近 7 天趋势: 按 createdAt 落桶(仅内存台账, 服务重启归零).
+  const days = [];
+  const today = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    const label = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const start = Math.floor(d.getTime() / 1000);
+    const total = jobList.filter((j) => j.createdAt >= start && j.createdAt < start + 86400).length;
+    days.push({ date: label, total });
+  }
+  return {
+    service: {
+      version: VERSION,
+      uptime: nowSec() - counters.startedAt,
+      upstream: UPSTREAM,
+      authMode: 'X-API-Key (service-level)',
+      serviceKeyConfigured: Boolean(SERVICE_API_KEY),
+      upstreamKeyConfigured: Boolean(UPSTREAM_KEY),
+      upstreamKeyMode: UPSTREAM_KEY ? '服务端持有' : 'BYOK 回退(客户端 X-Runware-Key)',
+    },
+    counters: {
+      submitted: counters.submitted,
+      submitFailed: counters.submitFailed,
+      queries: counters.queries,
+      webhooks: counters.webhooks,
+      trackedJobs: jobs.size,
+    },
+    models: { count: MODEL_CATALOG.length, source: '本地注册表' },
+    trend: days,
+    byModel,
+    recent: [...jobs.entries()].slice(-8).reverse().map(([id, j]) => ({
+      id, model: j.clientModelName, created_at: j.createdAt,
+    })),
+  };
+}
+
+function panelModels() {
+  return { models: MODEL_CATALOG, defaultModel: RUNWARE_SEEDANCE, source: '本地注册表 (与 convert.mjs 对齐)' };
+}
+
+function panelDocs() {
+  return {
+    base: '当前服务域名',
+    auth: { header: 'X-API-Key', note: '服务级 key；上游 Runware key 由服务端 env 持有' },
+    endpoints: [
+      { method: 'POST', path: '/v1/contents/generations/tasks', auth: true, desc: '创建任务 (计费) → {id}', body: 'canonical 请求 (方舟 Seedance 形态)' },
+      { method: 'GET', path: '/v1/contents/generations/tasks/{id}', auth: true, desc: '查询任务 → canonical task', body: '—' },
+      { method: 'POST', path: '/v1/preview', auth: false, desc: '纯转换预览 (零成本, 不连上游)', body: 'canonical 请求' },
+      { method: 'POST', path: '/v1/webhook', auth: false, desc: 'webhook 回调接收 (幂等)', body: 'Runware {data[],errors[]}' },
+      { method: 'GET', path: '/health', auth: false, desc: '健康检查 + 配置布尔状态', body: '—' },
+    ],
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -266,6 +383,41 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
 
     if (req.method === 'GET' && (p === '/' || p === '/index.html')) return await serveIndex(res);
+    if (req.method === 'GET' && p === '/favicon.svg') return serveFavicon(res);
+    if (req.method === 'GET' && p === '/panel/assets/styles.css') return await serveAsset(res, 'styles.css');
+    if (req.method === 'GET' && p === '/panel/assets/app.js') return await serveAsset(res, 'app.js');
+
+    // 面板 API: 统一 X-API-Key 鉴权; /login 用 /v1/verify 同口径探测.
+    if (p === '/panel/api/login' && req.method === 'POST') {
+      const auth = clientAuth(req);
+      if (!auth.ok) return authError(res, auth);
+      return json(res, 200, { ok: true, version: VERSION });
+    }
+    if (req.method === 'GET' && p === '/panel/api/overview') {
+      if (!panelAuth(req, res)) return;
+      return json(res, 200, panelOverview());
+    }
+    if (req.method === 'GET' && p === '/panel/api/models') {
+      if (!panelAuth(req, res)) return;
+      return json(res, 200, panelModels());
+    }
+    if (req.method === 'GET' && p === '/panel/api/docs') {
+      if (!panelAuth(req, res)) return;
+      return json(res, 200, panelDocs());
+    }
+    if (req.method === 'GET' && p === '/panel/api/keys') {
+      if (!panelAuth(req, res)) return;
+      // 只回布尔与掩码尾 4 位, 绝不回显明文 key.
+      const tail = (s) => s ? '••••' + s.slice(-4) : null;
+      return json(res, 200, {
+        mode: 'service-level',
+        serviceKey: tail(SERVICE_API_KEY),
+        upstreamKey: tail(UPSTREAM_KEY),
+        upstreamMode: UPSTREAM_KEY ? '服务端持有 (env RUNWARE_API_KEY)' : 'BYOK 回退',
+        note: '服务 key 用于客户端鉴权；上游 key 不经过客户端。密钥明文只在服务端 .env, 面板永不回显。',
+      });
+    }
+
     if (req.method === 'GET' && p === '/health')
       return json(res, 200, {
         ok: true, version: VERSION, models: Object.keys(MODEL_ALIASES),
