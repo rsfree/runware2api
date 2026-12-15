@@ -328,11 +328,12 @@ export function toRunware(req) {
   if (Object.keys(settings).length) task.settings = settings;
   if (req.callback_url) task.webhookURL = req.callback_url;
 
+  // 方舟标准字段中 Runware 无对应能力者: 忽略并告警, 不硬拒.
+  // 网关按方舟协议层会默认注入 watermark 等字段, 硬拒会让正常调用全 400(实测 happywan 踩坑).
+  // 与上面 generate_audio/draft/omni 的策略统一: 不支持 → warning, 让请求能走到上游.
   for (const key of ['seed', 'camera_fixed', 'service_tier', 'frames', 'watermark', 'output_format']) {
     if (req[key] !== undefined)
-      throw new ConvertReject(
-        'InvalidParameter.UnsupportedParameter', key, `canonical 字段 ${key} 在 Runware Seedance 2.5 不可映射`,
-      );
+      warnings.push(`canonical 字段 ${key} 在 ${model} 不可映射, 已忽略`);
   }
 
   return { value: task, warnings };
