@@ -76,6 +76,20 @@ const RATIO_TO_WH = {
   '9:16': [9, 16],
 };
 
+// Runware 对 klingai:kling-video@4.5-preview 的 t2v 只接受这 12 组固定像素对.
+// 只有 480p / 1080p 两档, 无 720p; 1080p 非标准值(16:9 是 1888x1072 非 1920x1080).
+// 通用 RES_TO_WH 自由缩放算出的 854x480 / 1280x720 / 1920x1080 全部会被上游 400 拒绝.
+const KLING_WH = {
+  '480p': {
+    '21:9': [976, 416], '16:9': [848, 480], '4:3': [720, 544],
+    '1:1': [640, 640], '3:4': [544, 720], '9:16': [480, 848],
+  },
+  '1080p': {
+    '21:9': [2176, 928], '16:9': [1888, 1072], '4:3': [1648, 1248],
+    '1:1': [1440, 1440], '3:4': [1248, 1648], '9:16': [1072, 1888],
+  },
+};
+
 export class ConvertReject extends Error {
   constructor(code, param, message) {
     super(message);
@@ -212,14 +226,30 @@ export function toRunware(req) {
   let width;
   let height;
   if (req.ratio && req.ratio !== 'adaptive' && !hasFrame && !(omni === 'edit' || omni === 'extend')) {
-    const res = req.resolution ?? '720p';
-    const base = RES_TO_WH[res] ?? RES_TO_WH['720p'];
     const ar = RATIO_TO_WH[req.ratio];
     if (!ar) throw new ConvertReject('InvalidParameter', 'ratio', `未知 ratio: ${req.ratio}`);
-    const scale = Math.min(base[0] / ar[0], base[1] / ar[1]);
-    width = Math.round((ar[0] * scale) / 2) * 2;
-    height = Math.round((ar[1] * scale) / 2) * 2;
-    warnings.push(`canonical ratio=${req.ratio} → Runware width/height=${width}x${height} (有损换算 B 级)`);
+
+    if (limits.family === 'kling') {
+      // Kling 4.5 尺寸是官方固定白名单, 不是自由缩放: resolution × ratio 直接查表.
+      // 无 resolution 时按 480p 查(而非通用的 720p 默认), 避免算出 1280x720 被上游拒.
+      const res = req.resolution ?? '480p';
+      if (!limits.resolutions.includes(res))
+        throw new ConvertReject('InvalidParameter', 'resolution',
+          `resolution=${res} 不被 ${model} 支持; 可选: ${limits.resolutions.join(', ')}`);
+      const wh = KLING_WH[res][req.ratio];
+      if (!wh)
+        throw new ConvertReject('InvalidParameter', 'ratio',
+          `ratio=${req.ratio} 在 ${model} ${res} 下无对应白名单尺寸; 可选: ${Object.keys(KLING_WH[res]).join(', ')}`);
+      [width, height] = wh;
+      warnings.push(`kling 白名单: ${res}/${req.ratio} → ${width}x${height} (官方固定像素对, 无有损换算)`);
+    } else {
+      const res = req.resolution ?? '720p';
+      const base = RES_TO_WH[res] ?? RES_TO_WH['720p'];
+      const scale = Math.min(base[0] / ar[0], base[1] / ar[1]);
+      width = Math.round((ar[0] * scale) / 2) * 2;
+      height = Math.round((ar[1] * scale) / 2) * 2;
+      warnings.push(`canonical ratio=${req.ratio} → Runware width/height=${width}x${height} (有损换算 B 级)`);
+    }
   } else if (req.ratio) {
     warnings.push(`ratio=${req.ratio} 在该场景不适用, 已丢弃, 由上游跟随素材比例`);
   }
