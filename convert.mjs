@@ -12,15 +12,43 @@ export const MODEL_ALIASES = {
   'minimax:h3@lite': 'minimax:h3@lite',
   'minimax-h3': 'minimax:h3@0',
   'minimax:h3@0': 'minimax:h3@0',
+  // Kling 4.5 Preview: 仅帧图/文生视频, 无参考素材/operation; duration 3-45, 480p|1080p
+  'kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
+  'klingai:kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
+  // HappyWan (Wan4.0): 全模态 50/10/10, operation edit|extend|reference; duration 2-45, 480/720/1080
+  'happywan@0': 'alibaba:happywan@0',
+  'alibaba:happywan@0': 'alibaba:happywan@0',
 };
 
 // 各模型族上限与能力, 按各自官方文档; 不搞一刀切.
+// images=参考图上限(不含首帧); videos/audios=参考视频/音频上限; durMin/durMax=时长秒.
 const MODEL_LIMITS = {
-  seedance: { family: 'seedance', images: 30, videos: 10, audios: 10, durMax: 30,
-              resolutions: ['480p', '720p', '1080p', '4k'], audioSetting: true, operation: true },
-  minimax:  { family: 'minimax', images: 9, videos: 6, audios: 3, durMax: 15,
-              resolutions: ['480p', '768p'], audioSetting: false, operation: false },
+  seedance: { family: 'seedance', images: 30, videos: 10, audios: 10, durMin: 4, durMax: 30,
+              resolutions: ['480p', '720p', '1080p', '4k'], audioSetting: true, operation: true,
+              refVideos: true, refAudios: true },
+  minimax:  { family: 'minimax', images: 9, videos: 6, audios: 3, durMin: 4, durMax: 15,
+              resolutions: ['480p', '768p'], audioSetting: false, operation: false,
+              refVideos: true, refAudios: true, strictResolutionFrame: true },
+  kling:    { family: 'kling', images: 0, videos: 0, audios: 0, durMin: 3, durMax: 45,
+              resolutions: ['480p', '1080p'], audioSetting: false, operation: false,
+              refVideos: false, refAudios: false },
+  happywan: { family: 'happywan', images: 50, videos: 10, audios: 10, durMin: 2, durMax: 45,
+              resolutions: ['480p', '720p', '1080p'], audioSetting: false, operation: true,
+              refVideos: true, refAudios: true },
 };
+
+// AIR ID 前缀 → 族, 显式映射; 不再用 startsWith('minimax:') 的二选一硬编码.
+const AIR_FAMILY = {
+  'bytedance:seedance@': 'seedance',
+  'minimax:': 'minimax',
+  'klingai:': 'kling',
+  'alibaba:happywan@': 'happywan',
+};
+function familyOf(air) {
+  for (const [prefix, fam] of Object.entries(AIR_FAMILY))
+    if (air.startsWith(prefix)) return fam;
+  throw new ConvertReject('InvalidParameter.Model', 'model', `无法识别 AIR ID 族: ${air}`);
+}
 
 export function resolveModel(name) {
   const key = String(name || '').trim();
@@ -28,7 +56,7 @@ export function resolveModel(name) {
   if (!air)
     throw new ConvertReject('InvalidParameter.Model', 'model',
       `未知模型 ${key || '(空)'}; 可选: ${Object.keys(MODEL_ALIASES).join(', ')}`);
-  return { air, limits: MODEL_LIMITS[air.startsWith('minimax:') ? 'minimax' : 'seedance'] };
+  return { air, limits: MODEL_LIMITS[familyOf(air)] };
 }
 
 const RES_TO_WH = {
@@ -142,7 +170,16 @@ export function toRunware(req) {
   for (const img of images) {
     if (img.role === 'first_frame') frameImages.push({ image: img.image_url.url, frame: 'first' });
     else if (img.role === 'last_frame') frameImages.push({ image: img.image_url.url, frame: 'last' });
-    else if (img.role === 'reference_image' || img.role === undefined) referenceImages.push(img.image_url.url);
+    else if (img.role === 'reference_image') referenceImages.push(img.image_url.url);
+    else if (img.role === undefined) {
+      // 无 role 图: 不支持参考图的族(kling images=0)只能当首帧, 否则清晰 400 无意义.
+      if (limits.images === 0) {
+        frameImages.push({ image: img.image_url.url, frame: 'first' });
+        warnings.push(`${model} 不支持参考图, 无 role 图已按 first_frame 处理`);
+      } else {
+        referenceImages.push(img.image_url.url);
+      }
+    }
   }
   if (frameImages.length > 2)
     throw new ConvertReject('InvalidParameter', 'content[].role', 'frameImages 最多 2 张(first/last)');
@@ -190,8 +227,8 @@ export function toRunware(req) {
   let duration;
   if (req.duration !== undefined) {
     if (req.duration === -1) duration = 'auto';
-    else if (req.duration < 4 || req.duration > limits.durMax)
-      throw new ConvertReject('InvalidParameter', 'duration', `duration 须在 [4,${limits.durMax}] 或 -1`);
+    else if (req.duration < limits.durMin || req.duration > limits.durMax)
+      throw new ConvertReject('InvalidParameter', 'duration', `duration 须在 [${limits.durMin},${limits.durMax}] 或 -1 (${model})`);
     else duration = req.duration;
   }
 
@@ -221,7 +258,7 @@ export function toRunware(req) {
   // 规则3: 给了 resolution 必须配 frameImages; 纯文生视频不能用 resolution 预设, 只能 width/height.
   // 注意: 这是 h3@lite 专属约束, seedance 不受限(纯文生视频可给 resolution), 必须按模型族限定.
   // 飞哥实测踩坑: content 里无 role 的 image_url 被归到 referenceImages, 带 resolution 直接 400.
-  if (limits.family === 'minimax' && req.resolution && !inputs.frameImages && !hasFrame) {
+  if (limits.strictResolutionFrame && req.resolution && !inputs.frameImages && !hasFrame) {
     // 分辨率合法性先校验: 降级分支绕过了 task 构造处的原校验, 非法值不能静默降级
     if (!limits.resolutions.includes(req.resolution))
       throw new ConvertReject('InvalidParameter', 'resolution',
