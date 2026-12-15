@@ -85,9 +85,9 @@
   }
 
   // -------------------------------------------------------------------- API
-  // 面板 API 与 v1 API 统一用 X-API-Key(服务级 key).
+  // 面板 API 与 v1 API 统一用 Authorization: Bearer(服务级 key).
   async function api(path, opts = {}) {
-    const headers = { 'X-API-Key': S.key };
+    const headers = { 'Authorization': 'Bearer ' + S.key };
     if (opts.body) headers['Content-Type'] = 'application/json';
     const res = await fetch(path, {
       method: opts.method || 'GET', headers,
@@ -143,7 +143,7 @@
     $('#gateErr').textContent = '';
     try {
       const res = await fetch('/panel/api/login', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Key': key },
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({ key }),
       });
       if (!res.ok) {
@@ -583,7 +583,7 @@
       </div>`;
   }
   function curlSample() {
-    return `curl.exe -X POST "https://runwareai.1task.cn/v1/contents/generations/tasks" ^\n  -H "X-API-Key: <服务KEY>" ^\n  -H "Content-Type: application/json" ^\n  -d "{\\"model\\":\\"seedance-2-5\\",\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"一只橘猫在窗台上打盹\\"}],\\"resolution\\":\\"720p\\",\\"duration\\":5}"`;
+    return `curl.exe -X POST "https://runwareai.1task.cn/v1/contents/generations/tasks" ^\n  -H "Authorization: Bearer <服务KEY>" ^\n  -H "Content-Type: application/json" ^\n  -d "{\\"model\\":\\"seedance-2-5\\",\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"一只橘猫在窗台上打盹\\"}],\\"resolution\\":\\"720p\\",\\"duration\\":5}"`;
   }
 
   // --------------------------------------------------------------- 访问密钥
@@ -598,7 +598,7 @@
           <dl class="kv">
             <dt>模式</dt><dd>${esc(d.mode)}</dd>
             <dt>服务 Key</dt><dd><code>${esc(d.serviceKey || '未配置')}</code></dd>
-            <dt>请求头</dt><dd><code>X-API-Key</code></dd>
+            <dt>请求头</dt><dd><code>Authorization: Bearer &lt;服务KEY&gt;</code></dd>
             <dt>用途</dt><dd>客户端调用本网关的创建/查询接口；面板登录也用它</dd>
           </dl>
         </div>

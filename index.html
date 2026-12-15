@@ -41,7 +41,7 @@
   <p class="sub">对外说方舟 Seedance 协议，内部转成 Runware <code>videoInference</code>。中转模式：填服务 key，上游 key 由服务端持有，客户端不接触。</p>
 
   <div class="card" id="gate">
-    <label>服务 API Key（X-API-Key，服务端配置；上游 Runware key 由服务端持有）</label>
+    <label>服务 API Key（Authorization: Bearer，服务端配置；上游 Runware key 由服务端持有）</label>
     <input type="password" id="key" placeholder="粘贴服务 API Key" autocomplete="off" />
     <div class="row"><button onclick="enter()">进入控制台</button><span class="hint">校验通过后进入；「转换预览」无需 key（零成本、不连上游）</span></div>
     <div class="hint" id="loginErr" style="color:#e5484d;margin-top:6px"></div>
@@ -56,7 +56,7 @@
         <li><code>POST /v1/preview</code> 纯转换预览（零成本）</li>
         <li><code>GET /health</code> 健康检查</li>
       </ul>
-      <p class="hint">鉴权头：<code>X-API-Key: &lt;SERVICE_API_KEY&gt;</code>（上游 key 由服务端 env 持有，不经过客户端）<br />
+      <p class="hint">鉴权头：<code>Authorization: Bearer &lt;SERVICE_API_KEY&gt;</code>（上游 key 由服务端 env 持有，不经过客户端）<br />
       服务端域名直连，无需 sharecode。</p>
     </div>
 
@@ -107,7 +107,7 @@ async function enter(){
   const k = $('key').value.trim();
   $('loginErr').textContent = '';
   if(!k){ $('loginErr').textContent='请输入服务 API Key'; return; }
-  const r = await fetch(url('/v1/verify'), {headers:{'X-API-Key':k}});
+  const r = await fetch(url('/v1/verify'), {headers:{'Authorization':'Bearer '+k}});
   if(!r.ok){ $('loginErr').textContent='服务 API Key 无效或服务端未配置鉴权'; return; }
   apiKey = k; $('gate').style.display='none'; $('console').style.display='block'; loadSample('t2v');
 }
@@ -122,13 +122,13 @@ async function submitTask(){
   const body=parseReq(); if(!body) return;
   if(!apiKey){ $('out').textContent='请先在顶部填入服务 API Key（提交会真实计费）'; return; }
   if(!confirm('确认提交真实生成任务？这会产生 Runware 费用。')) return;
-  const r=await api('/v1/contents/generations/tasks',{method:'POST',headers:{'Content-Type':'application/json','X-API-Key':apiKey},body:JSON.stringify(body)});
+  const r=await api('/v1/contents/generations/tasks',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey},body:JSON.stringify(body)});
   show(r,r.data); if(r.data && r.data.id) $('taskId').value=r.data.id;
 }
 async function queryTask(){
   const id=$('taskId').value.trim(); if(!id){ $('out').textContent='请填任务 id'; return; }
   if(!apiKey){ $('out').textContent='请填入服务 API Key'; return; }
-  const r=await api('/v1/contents/generations/tasks/'+encodeURIComponent(id),{headers:{'X-API-Key':apiKey}});
+  const r=await api('/v1/contents/generations/tasks/'+encodeURIComponent(id),{headers:{'Authorization':'Bearer '+apiKey}});
   show(r,r.data);
 }
 </script>

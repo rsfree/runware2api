@@ -2,15 +2,15 @@
 //
 // 对外说方舟 Seedance 协议, 内部转成 Runware videoInference.
 // 鉴权 (中转模式):
-//   1) 客户端用 X-API-Key: <SERVICE_API_KEY> 鉴权 (服务端 env 配置, 不落代码/日志/证据).
+//   1) 客户端用 Authorization: Bearer <SERVICE_API_KEY> 鉴权 (方舟/OpenAI 标准; 兼容旧 X-API-Key).
 //   2) 服务端用 env RUNWARE_API_KEY 转发到上游 (客户端不接触上游 key).
 //   3) 兜底: 服务端未配 RUNWARE_API_KEY 时, 允许 BYOK (X-Runware-Key 透传).
 // 计费: 服务本身不发任何生成请求; 只有带服务 key 的创建端点才会转发(调用方主动触发).
 // 端点:
 //   GET  /health
 //   POST /v1/preview                          本地纯转换预览(零成本, 不连上游)
-//   POST /v1/contents/generations/tasks       创建任务(需 X-API-Key) -> {id}
-//   GET  /v1/contents/generations/tasks/:id   查询任务(需 X-API-Key) -> canonical task
+//   POST /v1/contents/generations/tasks       创建任务(需 Bearer) -> {id}
+//   GET  /v1/contents/generations/tasks/:id   查询任务(需 Bearer) -> canonical task
 //   POST /api/v3/contents/generations/tasks   创建任务(方舟原生路径别名, 同上 handler)
 //   GET  /api/v3/contents/generations/tasks/:id 查询任务(方舟原生路径别名)
 //   GET  /v1/tasks/:id                        查询任务别名
@@ -86,7 +86,7 @@ function touchJob(id, patch) {
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'X-API-Key, X-Runware-Key, Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, X-API-Key, X-Runware-Key, Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 }
 
@@ -109,13 +109,20 @@ async function readBody(req, limit = 4 * 1024 * 1024) {
   catch { throw new ConvertReject('invalid_request', '', 'body 不是合法 JSON'); }
 }
 
-// 客户端鉴权: X-API-Key 必须等于服务端 SERVICE_API_KEY.
+// 客户端鉴权: Authorization: Bearer <SERVICE_API_KEY> (方舟/OpenAI 标准).
+// 兼容裸 Authorization: <key> 与旧 X-API-Key, 让既有调用方平滑过渡; 对外口径统一 Bearer.
 function clientAuth(req) {
   if (!SERVICE_API_KEY)
     return { ok: false, code: 'SERVICE_KEY_UNSET', message: '服务端未配置 SERVICE_API_KEY' };
-  const supplied = String(req.headers['x-api-key'] || '').trim();
-  if (!supplied) return { ok: false, code: 'MISSING_SERVICE_KEY', message: '缺少 X-API-Key 请求头' };
-  if (supplied !== SERVICE_API_KEY) return { ok: false, code: 'INVALID_SERVICE_KEY', message: 'X-API-Key 无效' };
+  const authHeader = String(req.headers['authorization'] || '').trim();
+  let supplied = '';
+  if (authHeader) {
+    const m = authHeader.match(/^Bearer\s+(.+)$/i);
+    supplied = (m ? m[1] : authHeader).trim();
+  }
+  if (!supplied) supplied = String(req.headers['x-api-key'] || '').trim();
+  if (!supplied) return { ok: false, code: 'MISSING_SERVICE_KEY', message: '缺少 Authorization: Bearer <服务KEY> 请求头' };
+  if (supplied !== SERVICE_API_KEY) return { ok: false, code: 'INVALID_SERVICE_KEY', message: 'Authorization Bearer 服务KEY 无效' };
   return { ok: true };
 }
 
@@ -381,8 +388,8 @@ function serveFavicon(res) {
   res.end(svg);
 }
 
-// -------------------------------------------------------- 面板 API (需 X-API-Key)
-// 面板统一用 X-API-Key(与 API 同口径), 前端存 localStorage, 每次请求带上.
+// -------------------------------------------------------- 面板 API (需 Authorization: Bearer)
+// 面板统一用 Authorization: Bearer(与 API 同口径), 前端存 localStorage, 每次请求带上.
 function panelAuth(req, res) {
   const auth = clientAuth(req);
   if (!auth.ok) { authError(res, auth); return false; }
@@ -408,7 +415,7 @@ function panelOverview() {
       version: VERSION,
       uptime: nowSec() - counters.startedAt,
       upstream: UPSTREAM,
-      authMode: 'X-API-Key (service-level)',
+      authMode: 'Authorization: Bearer (service-level)',
       serviceKeyConfigured: Boolean(SERVICE_API_KEY),
       upstreamKeyConfigured: Boolean(UPSTREAM_KEY),
       upstreamKeyMode: UPSTREAM_KEY ? '服务端持有' : 'BYOK 回退(客户端 X-Runware-Key)',
@@ -443,7 +450,7 @@ function panelModels() {
 function panelDocs() {
   return {
     base: '当前服务域名',
-    auth: { header: 'X-API-Key', note: '服务级 key；上游 Runware key 由服务端 env 持有' },
+    auth: { header: 'Authorization: Bearer', note: '服务级 key (方舟/OpenAI 标准)；上游 Runware key 由服务端 env 持有' },
     endpoints: [
       { method: 'POST', path: '/v1/contents/generations/tasks', auth: true, desc: '创建任务 (计费) → {id}', body: 'canonical 请求 (方舟 Seedance 形态)' },
       { method: 'GET', path: '/v1/contents/generations/tasks/{id}', auth: true, desc: '查询任务 → canonical task', body: '—' },
@@ -467,7 +474,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/panel/assets/styles.css') return await serveAsset(res, 'styles.css');
     if (req.method === 'GET' && p === '/panel/assets/app.js') return await serveAsset(res, 'app.js');
 
-    // 面板 API: 统一 X-API-Key 鉴权; /login 用 /v1/verify 同口径探测.
+    // 面板 API: 统一 Authorization: Bearer 鉴权; /login 用 /v1/verify 同口径探测.
     if (p === '/panel/api/login' && req.method === 'POST') {
       const auth = clientAuth(req);
       if (!auth.ok) return authError(res, auth);
@@ -502,7 +509,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true, version: VERSION, models: Object.keys(MODEL_ALIASES),
         defaultModel: RUNWARE_SEEDANCE, upstream: UPSTREAM,
-        auth: 'API_KEY', keyHeader: 'X-API-Key',
+        auth: 'Bearer', keyHeader: 'Authorization',
         serviceKeyConfigured: Boolean(SERVICE_API_KEY), upstreamKeyConfigured: Boolean(UPSTREAM_KEY),
       });
 
@@ -512,10 +519,10 @@ const server = http.createServer(async (req, res) => {
         hasApiKey: Boolean(req.headers['x-api-key']),
         hasXRunwareKey: Boolean(req.headers['x-runware-key']),
         hasAuthorization: Boolean(req.headers['authorization']),
-        note: '客户端鉴权用 X-API-Key; 上游 key 由服务端 env 持有',
+        note: '客户端鉴权用 Authorization: Bearer; 上游 key 由服务端 env 持有',
       });
 
-    // 登录校验: 只需 X-API-Key, 零成本、不连上游. 供控制台进入时探测.
+    // 登录校验: 只需 Authorization: Bearer, 零成本、不连上游. 供控制台进入时探测.
     if (req.method === 'GET' && p === '/v1/verify') {
       const auth = clientAuth(req);
       if (!auth.ok) return authError(res, auth);
@@ -548,5 +555,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  models  : ${Object.keys(MODEL_ALIASES).join(', ')}`);
   console.log(`  default : ${RUNWARE_SEEDANCE}`);
   console.log(`  upstream: ${UPSTREAM}`);
-  console.log(`  auth    : API_KEY (service=${SERVICE_API_KEY ? 'set' : 'UNSET'}, upstream=${UPSTREAM_KEY ? 'set' : 'BYOK-fallback'})`);
+  console.log(`  auth    : Bearer (service=${SERVICE_API_KEY ? 'set' : 'UNSET'}, upstream=${UPSTREAM_KEY ? 'set' : 'BYOK-fallback'})`);
 });

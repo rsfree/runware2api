@@ -81,11 +81,11 @@
       <circle cx="25" cy="10" r="2.2" fill="#7de2b8"/>
     </svg>
     <h2>需要访问密钥</h2>
-    <p>该网关已启用服务级 Key 鉴权。填入服务 <code>X-API-Key</code> 进入控制台；上游 Runware key 由服务端持有，客户端不接触。</p>
+    <p>该网关已启用服务级 Key 鉴权。填入服务 <code>Authorization: Bearer</code> Key 进入控制台；上游 Runware key 由服务端持有，客户端不接触。</p>
     <input class="input" id="gateKey" type="password" placeholder="sk-…" autocomplete="off" style="width:100%">
     <div class="err" id="gateErr"></div>
     <button class="btn primary" type="submit" style="width:100%;height:36px;margin-top:4px">进入控制台</button>
-    <div class="path"><code>GET /health</code> 与 <code>POST /v1/preview</code> 免鉴权、零成本；其余接口需 <code>X-API-Key: &lt;服务KEY&gt;</code></div>
+    <div class="path"><code>GET /health</code> 与 <code>POST /v1/preview</code> 免鉴权、零成本；其余接口需 <code>Authorization: Bearer &lt;服务KEY&gt;</code></div>
   </form>
 </div>
 

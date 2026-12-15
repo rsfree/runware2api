@@ -9,7 +9,7 @@
 - 对外统一方舟 Seedance 契约：`POST /v1/contents/generations/tasks` → `{id}`，`GET .../tasks/{id}` 查任务
 - 多模型：`seedance-2-5` / `minimax-h3-lite` / `minimax-h3`（也接受 Runware AIR ID 直传）
 - 全模态输入：文本 / 首帧图 / 参考图 / 参考视频 / 参考音频 → 视频
-- 中转鉴权：客户端 `X-API-Key`（服务 key）→ 服务端用 env 的 `RUNWARE_API_KEY` 转发
+- 中转鉴权：客户端 `Authorization: Bearer`（服务 key，方舟/OpenAI 标准）→ 服务端用 env 的 `RUNWARE_API_KEY` 转发
 - 产物闸门 + 错误重铸：上游报成功但无产物 URL 不判 succeeded；错误映射回方舟错误码
 - Web 控制台：填服务 key 校验后进入，含样例加载 / 零成本预览 / 提交 / 查询
 - 零 npm 依赖：原生 Node HTTP 服务，镜像小、启动快
@@ -36,17 +36,17 @@ PORT=3000 SERVICE_API_KEY=xxx RUNWARE_API_KEY=yyy node server.mjs
 | `GET /health` | 健康检查（含模型列表、鉴权配置布尔值，不回显 key） |
 | `GET /v1/verify` | 服务 key 校验（零成本、不连上游） |
 | `POST /v1/preview` | 纯转换预览（零成本、不连上游） |
-| `POST /v1/contents/generations/tasks` | 创建任务 → `{id}`（需 `X-API-Key`） |
-| `GET /v1/contents/generations/tasks/{id}` | 查询任务 → canonical task（需 `X-API-Key`） |
+| `POST /v1/contents/generations/tasks` | 创建任务 → `{id}`（需 `Authorization: Bearer`） |
+| `GET /v1/contents/generations/tasks/{id}` | 查询任务 → canonical task（需 `Authorization: Bearer`） |
 | `POST /v1/webhook` | 回调接收（仅记录，幂等） |
 
 ## 鉴权模型
 
 ```
-客户端 --X-API-Key(服务key)--> 本网关 --env RUNWARE_API_KEY--> Runware
+客户端 --Authorization: Bearer(服务key)--> 本网关 --env RUNWARE_API_KEY--> Runware
 ```
 
-- 服务 key（`SERVICE_API_KEY`）：调用方在 `X-API-Key` 头传，错 key 401
+- 服务 key（`SERVICE_API_KEY`）：调用方在 `Authorization: Bearer <服务KEY>` 头传，错 key 401（兼容旧 `X-API-Key`）
 - 上游 key（`RUNWARE_API_KEY`）：服务端 env 持有，不进镜像、不落盘、不回显
 - 未配上游 key 时回退 BYOK（`X-Runware-Key` 头透传），供本地开发
 
@@ -68,19 +68,19 @@ docker compose pull && docker compose up -d
 文生视频（minimax-h3-lite，计费）：
 
 ```bash
-curl.exe -X POST "https://<your-domain>/v1/contents/generations/tasks" -H "Content-Type: application/json" -H "X-API-Key: <服务KEY>" -d "{\"model\":\"minimax-h3-lite\",\"content\":[{\"type\":\"text\",\"text\":\"a cat running in the park\"}],\"resolution\":\"480p\",\"duration\":5}"
+curl.exe -X POST "https://<your-domain>/v1/contents/generations/tasks" -H "Content-Type: application/json" -H "Authorization: Bearer <服务KEY>" -d "{\"model\":\"minimax-h3-lite\",\"content\":[{\"type\":\"text\",\"text\":\"a cat running in the park\"}],\"resolution\":\"480p\",\"duration\":5}"
 ```
 
 全模态（图+视频+音频 → 视频）：
 
 ```bash
-curl.exe -X POST "https://<your-domain>/v1/contents/generations/tasks" -H "Content-Type: application/json" -H "X-API-Key: <服务KEY>" -d "{\"model\":\"minimax-h3-lite\",\"content\":[{\"type\":\"text\",\"text\":\"use Picture 1 as identity, Video 1 for performance, Audio 1 as dialogue\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://.../face.png\"},\"role\":\"reference_image\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://.../perf.mp4\"},\"role\":\"reference_video\"},{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"https://.../voice.mp3\"},\"role\":\"reference_audio\"}],\"resolution\":\"480p\",\"duration\":8}"
+curl.exe -X POST "https://<your-domain>/v1/contents/generations/tasks" -H "Content-Type: application/json" -H "Authorization: Bearer <服务KEY>" -d "{\"model\":\"minimax-h3-lite\",\"content\":[{\"type\":\"text\",\"text\":\"use Picture 1 as identity, Video 1 for performance, Audio 1 as dialogue\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://.../face.png\"},\"role\":\"reference_image\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://.../perf.mp4\"},\"role\":\"reference_video\"},{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"https://.../voice.mp3\"},\"role\":\"reference_audio\"}],\"resolution\":\"480p\",\"duration\":8}"
 ```
 
 查结果（轮询到 `status: succeeded`，取 `content.video_url`）：
 
 ```bash
-curl.exe -H "X-API-Key: <服务KEY>" "https://<your-domain>/v1/contents/generations/tasks/<TASK_ID>"
+curl.exe -H "Authorization: Bearer <服务KEY>" "https://<your-domain>/v1/contents/generations/tasks/<TASK_ID>"
 ```
 
 ## 边界
