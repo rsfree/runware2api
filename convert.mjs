@@ -16,6 +16,8 @@ export const MODEL_ALIASES = {
   'kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
   'klingai:kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
   // HappyWan (Wan4.0): 全模态 50/10/10, operation edit|extend|reference; duration 2-45, 480/720/1080
+  // 2026-12-17: happywan 改为不支持参考视频(视频生视频/edit/extend) — 上游对视频输入不结算/不可用,
+  // 业务要求直接拒掉: videos=0 + operation=false(不再下发 settings.operation).
   'happywan@0': 'alibaba:happywan@0',
   'alibaba:happywan@0': 'alibaba:happywan@0',
 };
@@ -32,9 +34,10 @@ const MODEL_LIMITS = {
   kling:    { family: 'kling', images: 0, videos: 0, audios: 0, durMin: 3, durMax: 45,
               resolutions: ['480p', '1080p'], audioSetting: false, operation: false,
               refVideos: false, refAudios: false },
-  happywan: { family: 'happywan', images: 50, videos: 10, audios: 10, durMin: 2, durMax: 45,
-              resolutions: ['480p', '720p', '1080p'], audioSetting: false, operation: true,
-              refVideos: true, refAudios: true },
+  // HappyWan (Wan4.0): 全模态 50图/10音(参考视频 2026-12-17 关闭: videos=0, 不再支持 edit/extend/reference 视频输入)
+  happywan: { family: 'happywan', images: 50, videos: 0, audios: 10, durMin: 2, durMax: 45,
+              resolutions: ['480p', '720p', '1080p'], audioSetting: false, operation: false,
+              refVideos: false, refAudios: true },
 };
 
 // AIR ID 前缀 → 族, 显式映射; 不再用 startsWith('minimax:') 的二选一硬编码.
@@ -155,6 +158,15 @@ export function toRunware(req) {
 
   const omni = req.omni_reference_task_type;
   if (omni === 'auto') warnings.push('omni=auto → 不下发 settings.operation (由 prompt 判定)');
+
+  // 参考视频 / edit|extend 在 videos=0 的族 (happywan, kling) 一律前置拒绝.
+  // 必须在 `edit/extend 必须提供 reference_video` 之前判定, 否则缺视频时会报错成"必须提供 reference_video"误导.
+  const hasVideoInput = content.some((c) => c.type === 'video_url');
+  if (!limits.videos && (hasVideoInput || omni === 'edit' || omni === 'extend')) {
+    const why = omni === 'edit' ? '不支持视频编辑(edit)' : omni === 'extend' ? '不支持视频延展(extend)' : '不支持参考视频(视频生视频)';
+    throw new ConvertReject('InvalidParameter', 'content[]',
+      `${model} ${why} (${limits.family} videos 上限 0); 可选: text / 首帧(first_frame) / 首尾帧 / 参考图(reference_image) / 参考音频(reference_audio)`);
+  }
 
   if (omni === 'edit' || omni === 'extend') {
     const hasVideo = content.some((c) => c.type === 'video_url');
