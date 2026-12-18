@@ -23,7 +23,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   toRunware, toCreateResponse, fromPollResponse, toErrorEnvelope,
-  ConvertReject, RUNWARE_SEEDANCE, MODEL_ALIASES,
+  ConvertReject,
+  getDefaultModel, listModelAliases, listPanelModels, modelsConfigInfo, primeConfig,
+  MODELS_CONFIG_PATH,
 } from './convert.mjs';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -33,22 +35,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = '1.2.0';
 const WEB_DIR = path.join(__dirname, 'web');
 
-// 面板展示用的模型元数据(只读). 与 convert.mjs 的 MODEL_ALIASES/MODEL_LIMITS 对齐,
-// 手写一份是刻意的: 面板是"宣传面", 改能力矩阵应显式同步, 不静默跟着常量漂移.
-const MODEL_CATALOG = [
-  { key: 'seedance-2-5', name: 'Seedance 2.5', air: 'bytedance:seedance@2.5',
-    media: 'video', resolutions: ['480p', '720p', '1080p', '4k'], durMax: 30,
-    images: 30, videos: 10, audios: 10, audioSetting: true, operation: true,
-    note: '字节即梦同款；支持首尾帧、全模态参考、可关闭音频' },
-  { key: 'minimax-h3-lite', name: 'MiniMax H3 Lite', air: 'minimax:h3@lite',
-    media: 'video', resolutions: ['480p', '768p'], durMax: 15,
-    images: 9, videos: 6, audios: 3, audioSetting: false, operation: false,
-    note: '全模态轻量档；声音同步生成、不可关闭，无 operation 字段' },
-  { key: 'minimax-h3', name: 'MiniMax H3', air: 'minimax:h3@0',
-    media: 'video', resolutions: ['480p', '768p'], durMax: 15,
-    images: 9, videos: 6, audios: 3, audioSetting: false, operation: false,
-    note: '全模态标准档；声音同步生成、不可关闭，无 operation 字段' },
-];
+// 面板模型目录与默认模型: 全部来自 models.json (convert.mjs 的 listPanelModels/getDefaultModel),
+// 不再在 server.mjs 手写第二份 —— 单一事实源, 改 models.json 即同步.
 
 // 服务端持有的密钥 (env 注入, 不落代码/日志/证据).
 const SERVICE_API_KEY = String(process.env.SERVICE_API_KEY || '').trim();
@@ -427,7 +415,7 @@ function panelOverview() {
       webhooks: counters.webhooks,
       trackedJobs: jobs.size,
     },
-    models: { count: MODEL_CATALOG.length, source: '本地注册表' },
+    models: { count: listPanelModels().length, source: 'models.json (热重载)' },
     trend: days,
     byModel,
     recent: [...jobs.entries()].slice(-8).reverse().map(([id, j]) => ({
@@ -444,7 +432,7 @@ function panelOverview() {
 }
 
 function panelModels() {
-  return { models: MODEL_CATALOG, defaultModel: RUNWARE_SEEDANCE, source: '本地注册表 (与 convert.mjs 对齐)' };
+  return { models: listPanelModels(), defaultModel: getDefaultModel(), source: 'models.json (热重载)', config: modelsConfigInfo() };
 }
 
 function panelDocs() {
@@ -507,8 +495,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/health')
       return json(res, 200, {
-        ok: true, version: VERSION, models: Object.keys(MODEL_ALIASES),
-        defaultModel: RUNWARE_SEEDANCE, upstream: UPSTREAM,
+        ok: true, version: VERSION, models: listModelAliases(),
+        defaultModel: getDefaultModel(), upstream: UPSTREAM,
         auth: 'Bearer', keyHeader: 'Authorization',
         serviceKeyConfigured: Boolean(SERVICE_API_KEY), upstreamKeyConfigured: Boolean(UPSTREAM_KEY),
       });
@@ -550,10 +538,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// 启动前先校验 models.json: 坏配置直接抛错退出, 拒绝带病启动 (而不是 listen 后才在首个请求炸).
+try {
+  primeConfig();
+} catch (e) {
+  console.error(`[runware-video-gateway] 模型配置无效, 拒绝启动: ${e.message}`);
+  process.exit(1);
+}
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[runware-video-gateway] v${VERSION} listening on 0.0.0.0:${PORT}`);
-  console.log(`  models  : ${Object.keys(MODEL_ALIASES).join(', ')}`);
-  console.log(`  default : ${RUNWARE_SEEDANCE}`);
+  console.log(`  models  : ${listModelAliases().join(', ')}`);
+  console.log(`  default : ${getDefaultModel()}`);
+  console.log(`  config  : ${MODELS_CONFIG_PATH}`);
   console.log(`  upstream: ${UPSTREAM}`);
   console.log(`  auth    : Bearer (service=${SERVICE_API_KEY ? 'set' : 'UNSET'}, upstream=${UPSTREAM_KEY ? 'set' : 'BYOK-fallback'})`);
 });

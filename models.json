@@ -1,0 +1,133 @@
+{
+  "_doc": "Runware 视频模型能力声明（单一事实源）。改这个文件即可热重载生效；新增模型/改能力不必发版。字段说明见 README。",
+  "defaultModel": "seedance-2-5",
+  "families": {
+    "seedance": {
+      "airPrefixes": ["bytedance:seedance@"],
+      "images": 30,
+      "videos": 10,
+      "audios": 10,
+      "durMin": 4,
+      "durMax": 30,
+      "resolutions": ["480p", "720p", "1080p", "4k"],
+      "defaultResolution": "720p",
+      "audioSetting": true,
+      "operation": true,
+      "refVideos": true,
+      "refAudios": true
+    },
+    "minimax": {
+      "airPrefixes": ["minimax:"],
+      "images": 9,
+      "videos": 6,
+      "audios": 3,
+      "durMin": 4,
+      "durMax": 15,
+      "resolutions": ["480p", "768p"],
+      "defaultResolution": "720p",
+      "audioSetting": false,
+      "operation": false,
+      "refVideos": true,
+      "refAudios": true,
+      "strictResolutionFrame": true
+    },
+    "kling": {
+      "airPrefixes": ["klingai:"],
+      "images": 0,
+      "videos": 0,
+      "audios": 0,
+      "durMin": 3,
+      "durMax": 45,
+      "resolutions": ["480p", "1080p"],
+      "defaultResolution": "480p",
+      "audioSetting": false,
+      "operation": false,
+      "refVideos": false,
+      "refAudios": false,
+      "dimsTable": {
+        "480p": {
+          "21:9": [976, 416],
+          "16:9": [848, 480],
+          "4:3": [720, 544],
+          "1:1": [640, 640],
+          "3:4": [544, 720],
+          "9:16": [480, 848]
+        },
+        "1080p": {
+          "21:9": [2176, 928],
+          "16:9": [1888, 1072],
+          "4:3": [1648, 1248],
+          "1:1": [1440, 1440],
+          "3:4": [1248, 1648],
+          "9:16": [1072, 1888]
+        }
+      }
+    },
+    "happywan": {
+      "airPrefixes": ["alibaba:happywan@"],
+      "images": 50,
+      "videos": 0,
+      "audios": 10,
+      "durMin": 2,
+      "durMax": 45,
+      "resolutions": ["480p", "720p", "1080p"],
+      "defaultResolution": "720p",
+      "audioSetting": false,
+      "operation": false,
+      "refVideos": false,
+      "refAudios": true
+    }
+  },
+  "models": [
+    {
+      "id": "seedance-2-5",
+      "name": "Seedance 2.5",
+      "air": "bytedance:seedance@2.5",
+      "aliases": ["bytedance:seedance@2.5"],
+      "family": "seedance",
+      "media": "video",
+      "note": "字节即梦同款；支持首尾帧、全模态参考、可关闭音频",
+      "panel": true
+    },
+    {
+      "id": "minimax-h3-lite",
+      "name": "MiniMax H3 Lite",
+      "air": "minimax:h3@lite",
+      "aliases": ["minimax:h3@lite"],
+      "family": "minimax",
+      "media": "video",
+      "note": "全模态轻量档；声音同步生成、不可关闭，无 operation 字段",
+      "panel": true
+    },
+    {
+      "id": "minimax-h3",
+      "name": "MiniMax H3",
+      "air": "minimax:h3@0",
+      "aliases": ["minimax:h3@0"],
+      "family": "minimax",
+      "media": "video",
+      "note": "全模态标准档；声音同步生成、不可关闭，无 operation 字段",
+      "panel": true
+    },
+    {
+      "id": "kling-video@4.5-preview",
+      "name": "Kling Video 4.5 Preview",
+      "air": "klingai:kling-video@4.5-preview",
+      "aliases": ["klingai:kling-video@4.5-preview"],
+      "family": "kling",
+      "media": "video",
+      "note": "仅文生视频与帧图（首帧、首尾帧）；无参考素材、无 operation；480p/1080p 固定白名单尺寸",
+      "panel": true
+    },
+    {
+      "id": "happywan@0",
+      "name": "HappyWan",
+      "air": "alibaba:happywan@0",
+      "aliases": ["alibaba:happywan@0"],
+      "family": "happywan",
+      "media": "video",
+      "note": "全模态 50 图/10 音参考；不支持参考视频（视频生视频/编辑/延展）",
+      "panel": true
+    }
+  ]
+}

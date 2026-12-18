@@ -8,6 +8,9 @@ services:
       - "127.0.0.1:39100:3000"
     env_file:
       - .env
+    # 模型能力声明: 默认用镜像内 /app/models.json; 宿主机 ./models.json 存在时覆盖挂载, 改完即热重载(不用 rebuild).
+    volumes:
+      - ./models.json:/app/models.json:ro
     environment:
       PORT: "3000"
       TZ: Asia/Shanghai

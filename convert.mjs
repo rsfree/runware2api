@@ -2,64 +2,116 @@
 // 与 src/convert.ts 行为一致; server/ 用 .mjs 是为了不依赖沙盒的 TS 运行时版本.
 // 纪律: 差异只在映射层; 默认值不主动下发; 删除优于留空; usage 不许伪造; 产物闸门必过.
 
-export const RUNWARE_SEEDANCE = 'bytedance:seedance@2.5';
+import { readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// canonical model 名 → Runware AIR ID. 未命中即拒绝, 不猜、不静默改回默认.
-export const MODEL_ALIASES = {
-  'seedance-2-5': 'bytedance:seedance@2.5',
-  'bytedance:seedance@2.5': 'bytedance:seedance@2.5',
-  'minimax-h3-lite': 'minimax:h3@lite',
-  'minimax:h3@lite': 'minimax:h3@lite',
-  'minimax-h3': 'minimax:h3@0',
-  'minimax:h3@0': 'minimax:h3@0',
-  // Kling 4.5 Preview: 仅帧图/文生视频, 无参考素材/operation; duration 3-45, 480p|1080p
-  'kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
-  'klingai:kling-video@4.5-preview': 'klingai:kling-video@4.5-preview',
-  // HappyWan (Wan4.0): 全模态 50/10/10, operation edit|extend|reference; duration 2-45, 480/720/1080
-  // 2026-12-17: happywan 改为不支持参考视频(视频生视频/edit/extend) — 上游对视频输入不结算/不可用,
-  // 业务要求直接拒掉: videos=0 + operation=false(不再下发 settings.operation).
-  'happywan@0': 'alibaba:happywan@0',
-  'alibaba:happywan@0': 'alibaba:happywan@0',
-};
+// ===== 模型能力声明: 数据外置 (models.json), 改配置热重载, 不用发版 =====
+// 路径优先级: 环境变量 MODELS_CONFIG > 同目录 models.json (容器里是 /app/models.json, 可挂载热改).
+const __dir = path.dirname(fileURLToPath(import.meta.url));
+export const MODELS_CONFIG_PATH = String(process.env.MODELS_CONFIG || path.join(__dir, 'models.json')).trim();
 
-// 各模型族上限与能力, 按各自官方文档; 不搞一刀切.
-// images=参考图上限(不含首帧); videos/audios=参考视频/音频上限; durMin/durMax=时长秒.
-const MODEL_LIMITS = {
-  seedance: { family: 'seedance', images: 30, videos: 10, audios: 10, durMin: 4, durMax: 30,
-              resolutions: ['480p', '720p', '1080p', '4k'], audioSetting: true, operation: true,
-              refVideos: true, refAudios: true },
-  minimax:  { family: 'minimax', images: 9, videos: 6, audios: 3, durMin: 4, durMax: 15,
-              resolutions: ['480p', '768p'], audioSetting: false, operation: false,
-              refVideos: true, refAudios: true, strictResolutionFrame: true },
-  kling:    { family: 'kling', images: 0, videos: 0, audios: 0, durMin: 3, durMax: 45,
-              resolutions: ['480p', '1080p'], audioSetting: false, operation: false,
-              refVideos: false, refAudios: false },
-  // HappyWan (Wan4.0): 全模态 50图/10音(参考视频 2026-12-17 关闭: videos=0, 不再支持 edit/extend/reference 视频输入)
-  happywan: { family: 'happywan', images: 50, videos: 0, audios: 10, durMin: 2, durMax: 45,
-              resolutions: ['480p', '720p', '1080p'], audioSetting: false, operation: false,
-              refVideos: false, refAudios: true },
-};
+let _cfg = null; // { path, mtimeMs, loadedAt, aliases, families, models, defaultModel }
 
-// AIR ID 前缀 → 族, 显式映射; 不再用 startsWith('minimax:') 的二选一硬编码.
-const AIR_FAMILY = {
-  'bytedance:seedance@': 'seedance',
-  'minimax:': 'minimax',
-  'klingai:': 'kling',
-  'alibaba:happywan@': 'happywan',
-};
-function familyOf(air) {
-  for (const [prefix, fam] of Object.entries(AIR_FAMILY))
-    if (air.startsWith(prefix)) return fam;
-  throw new ConvertReject('InvalidParameter.Model', 'model', `无法识别 AIR ID 族: ${air}`);
+function buildConfig(raw, src) {
+  const families = {};
+  for (const [name, f] of Object.entries(raw.families || {})) {
+    for (const k of ['images', 'videos', 'audios', 'durMin', 'durMax', 'resolutions']) {
+      if (f[k] === undefined) throw new Error(`${src}: family "${name}" 缺字段 ${k}`);
+    }
+    if (!Array.isArray(f.resolutions) || !f.resolutions.length)
+      throw new Error(`${src}: family "${name}" resolutions 必须是非空数组`);
+    families[name] = { ...f, family: name, airPrefixes: f.airPrefixes || [] };
+  }
+  const aliases = {};
+  const models = [];
+  for (const m of raw.models || []) {
+    const fam = families[m.family];
+    if (!fam) throw new Error(`${src}: 模型 ${m.id} 引用未知 family "${m.family}"`);
+    if (!fam.airPrefixes.some((p) => m.air.startsWith(p)))
+      throw new Error(`${src}: 模型 ${m.id} air=${m.air} 与 family "${m.family}" 的 airPrefixes ${JSON.stringify(fam.airPrefixes)} 不匹配`);
+    for (const a of [m.id, ...(m.aliases || [])]) {
+      if (aliases[a] && aliases[a] !== m.air)
+        throw new Error(`${src}: 别名 "${a}" 冲突 (${aliases[a]} vs ${m.air})`);
+      aliases[a] = m.air;
+    }
+    models.push({ ...m, limits: fam });
+  }
+  if (!models.length) throw new Error(`${src}: models 为空`);
+  const defaultModel = raw.defaultModel || models[0].id;
+  if (!models.some((x) => x.id === defaultModel))
+    throw new Error(`${src}: defaultModel "${defaultModel}" 不在 models 中`);
+  return { aliases, families, models, defaultModel };
+}
+
+function loadConfig() {
+  let st;
+  try { st = statSync(MODELS_CONFIG_PATH); }
+  catch (e) { throw new Error(`模型配置读取失败 ${MODELS_CONFIG_PATH}: ${e.message}`); }
+  // 热重载: mtime 变了就重新读 (改 models.json 即生效, 不重启容器).
+  if (_cfg && _cfg.path === MODELS_CONFIG_PATH && _cfg.mtimeMs === st.mtimeMs) return _cfg;
+  let cfg;
+  try {
+    const raw = JSON.parse(readFileSync(MODELS_CONFIG_PATH, 'utf8'));
+    cfg = buildConfig(raw, MODELS_CONFIG_PATH);
+  } catch (e) {
+    // 热重载遇到坏配置: 保留上一份好配置继续服务, 记下错误 (健康检查可见), 不让一次误编辑打挂服务.
+    // 启动时还没有上一份配置 → 直接抛, 拒绝带病启动.
+    if (!_cfg) throw e;
+    _cfg.lastLoadError = String(e.message || e).slice(0, 300);
+    _cfg.lastLoadErrorAt = Math.floor(Date.now() / 1000);
+    return _cfg;
+  }
+  cfg.path = MODELS_CONFIG_PATH;
+  cfg.mtimeMs = st.mtimeMs;
+  cfg.loadedAt = Math.floor(Date.now() / 1000);
+  _cfg = cfg;
+  return cfg;
+}
+
+/** 启动校验: 立即加载并校验 models.json; 坏配置在此抛错 (server.mjs 在 listen 前调用, 拒绝带病启动). */
+export function primeConfig() { return loadConfig(); }
+
+/** 模型配置元信息 (健康检查/日志用). */
+export function modelsConfigInfo() {
+  const c = loadConfig();
+  return { path: c.path, models: c.models.length, families: Object.keys(c.families),
+           loadedAt: c.loadedAt, mtimeMs: c.mtimeMs,
+           lastLoadError: c.lastLoadError || null, lastLoadErrorAt: c.lastLoadErrorAt || null };
+}
+
+/** 默认模型 (canonical 名, 如 seedance-2-5). */
+export function getDefaultModel() { return loadConfig().defaultModel; }
+
+/** 全部可用 canonical 别名 (含 AIR ID 直传). */
+export function listModelAliases() { return Object.keys(loadConfig().aliases); }
+
+/** 面板用模型目录 (models.json 里 panel !== false 的项, 补上 family 的 limits 字段). */
+export function listPanelModels() {
+  const c = loadConfig();
+  return c.models.filter((m) => m.panel !== false).map((m) => {
+    const L = m.limits;
+    return {
+      key: m.id, name: m.name, air: m.air, media: m.media || 'video',
+      resolutions: L.resolutions, durMax: L.durMax,
+      images: L.images, videos: L.videos, audios: L.audios,
+      audioSetting: Boolean(L.audioSetting), operation: Boolean(L.operation),
+      note: m.note || '',
+    };
+  });
 }
 
 export function resolveModel(name) {
+  const cfg = loadConfig();
   const key = String(name || '').trim();
-  const air = MODEL_ALIASES[key];
+  const air = cfg.aliases[key];
   if (!air)
     throw new ConvertReject('InvalidParameter.Model', 'model',
-      `未知模型 ${key || '(空)'}; 可选: ${Object.keys(MODEL_ALIASES).join(', ')}`);
-  return { air, limits: MODEL_LIMITS[familyOf(air)] };
+      `未知模型 ${key || '(空)'}; 可选: ${Object.keys(cfg.aliases).join(', ')}`);
+  const entry = cfg.models.find((m) => m.air === air);
+  if (!entry)
+    throw new ConvertReject('InvalidParameter.Model', 'model', `模型 ${key} 的 AIR ${air} 未注册到 models`);
+  return { air, limits: entry.limits };
 }
 
 const RES_TO_WH = {
@@ -79,19 +131,8 @@ const RATIO_TO_WH = {
   '9:16': [9, 16],
 };
 
-// Runware 对 klingai:kling-video@4.5-preview 的 t2v 只接受这 12 组固定像素对.
-// 只有 480p / 1080p 两档, 无 720p; 1080p 非标准值(16:9 是 1888x1072 非 1920x1080).
-// 通用 RES_TO_WH 自由缩放算出的 854x480 / 1280x720 / 1920x1080 全部会被上游 400 拒绝.
-const KLING_WH = {
-  '480p': {
-    '21:9': [976, 416], '16:9': [848, 480], '4:3': [720, 544],
-    '1:1': [640, 640], '3:4': [544, 720], '9:16': [480, 848],
-  },
-  '1080p': {
-    '21:9': [2176, 928], '16:9': [1888, 1072], '4:3': [1648, 1248],
-    '1:1': [1440, 1440], '3:4': [1248, 1648], '9:16': [1072, 1888],
-  },
-};
+// 固定像素对白名单表已外置到 models.json 的 family.dimsTable (如 kling 的 480p/1080p 尺寸表):
+// Runware 对 klingai:kling-video@4.5-preview 的 t2v 只接受固定像素对; 通用自由缩放会被上游 400.
 
 export class ConvertReject extends Error {
   constructor(code, param, message) {
@@ -241,22 +282,22 @@ export function toRunware(req) {
     const ar = RATIO_TO_WH[req.ratio];
     if (!ar) throw new ConvertReject('InvalidParameter', 'ratio', `未知 ratio: ${req.ratio}`);
 
-    if (limits.family === 'kling') {
-      // Kling 4.5 尺寸是官方固定白名单, 不是自由缩放: resolution × ratio 直接查表.
-      // 无 resolution 时按 480p 查(而非通用的 720p 默认), 避免算出 1280x720 被上游拒.
-      const res = req.resolution ?? '480p';
+    if (limits.dimsTable) {
+      // 固定像素对白名单 (models.json family.dimsTable), 不是自由缩放: resolution × ratio 直接查表.
+      // 无 resolution 时用 family.defaultResolution (kling=480p, 避免拿到 1280x720 被上游拒).
+      const res = req.resolution ?? limits.defaultResolution ?? limits.resolutions[0];
       if (!limits.resolutions.includes(res))
         throw new ConvertReject('InvalidParameter', 'resolution',
           `resolution=${res} 不被 ${model} 支持; 可选: ${limits.resolutions.join(', ')}`);
-      const wh = KLING_WH[res][req.ratio];
+      const wh = limits.dimsTable[res]?.[req.ratio];
       if (!wh)
         throw new ConvertReject('InvalidParameter', 'ratio',
-          `ratio=${req.ratio} 在 ${model} ${res} 下无对应白名单尺寸; 可选: ${Object.keys(KLING_WH[res]).join(', ')}`);
+          `ratio=${req.ratio} 在 ${model} ${res} 下无对应白名单尺寸; 可选: ${Object.keys(limits.dimsTable[res] || {}).join(', ')}`);
       [width, height] = wh;
-      warnings.push(`kling 白名单: ${res}/${req.ratio} → ${width}x${height} (官方固定像素对, 无有损换算)`);
+      warnings.push(`${limits.family} 白名单: ${res}/${req.ratio} → ${width}x${height} (官方固定像素对, 无有损换算)`);
     } else {
-      const res = req.resolution ?? '720p';
-      const base = RES_TO_WH[res] ?? RES_TO_WH['720p'];
+      const res = req.resolution ?? limits.defaultResolution ?? '720p';
+      const base = RES_TO_WH[res] ?? RES_TO_WH[limits.defaultResolution ?? '720p'];
       const scale = Math.min(base[0] / ar[0], base[1] / ar[1]);
       width = Math.round((ar[0] * scale) / 2) * 2;
       height = Math.round((ar[1] * scale) / 2) * 2;

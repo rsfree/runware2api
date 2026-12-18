@@ -7,12 +7,51 @@
 ## 特性
 
 - 对外统一方舟 Seedance 契约：`POST /v1/contents/generations/tasks` → `{id}`，`GET .../tasks/{id}` 查任务
-- 多模型：`seedance-2-5` / `minimax-h3-lite` / `minimax-h3`（也接受 Runware AIR ID 直传）
-- 全模态输入：文本 / 首帧图 / 参考图 / 参考视频 / 参考音频 → 视频
+- 多模型：`seedance-2-5` / `minimax-h3-lite` / `minimax-h3` / `kling-video@4.5-preview` / `happywan@0`（也接受 Runware AIR ID 直传）
+- 模型能力声明外置：**`models.json` 为单一事实源**（别名/上限/分辨率/时长/尺寸白名单/专属开关），改 json 即热重载生效，**新增模型或改能力不用发版**
+- 全模态输入：文本 / 首帧图 / 参考图 / 参考视频 / 参考音频 → 视频（各模型按 `models.json` 的 `videos`/`images`/`audios` 上限校验）
 - 中转鉴权：客户端 `Authorization: Bearer`（服务 key，方舟/OpenAI 标准）→ 服务端用 env 的 `RUNWARE_API_KEY` 转发
 - 产物闸门 + 错误重铸：上游报成功但无产物 URL 不判 succeeded；错误映射回方舟错误码
 - Web 控制台：填服务 key 校验后进入，含样例加载 / 零成本预览 / 提交 / 查询
 - 零 npm 依赖：原生 Node HTTP 服务，镜像小、启动快
+
+## 模型配置（models.json）
+
+`models.json` 是模型能力的**唯一事实源**（`convert.mjs` / `server.mjs` / 面板能力表全部读它，不再有第二份硬编码）。
+
+- 路径：默认同目录 `models.json`（容器内 `/app/models.json`）；可用 `MODELS_CONFIG` 环境变量覆盖。
+- **热重载**：每次请求按文件 mtime 判断，改了 `models.json` 下一个请求即生效（不用重启/重建）。
+  - 改成合法配置 → 立即生效；
+  - 改成非法配置（未知 family / air 前缀不匹配 / 别名冲突）→ **保留上一份好配置继续服务**，错误记在 `/health` 的 `config.lastLoadError`；下次改对即恢复。
+  - 启动时配置非法 → **拒绝启动**（exit 1），不会带病监听。
+- 改能力/加模型的动作 = 改这个文件：
+  - 改单个模型能力（如 `videos: 0` 关视频生视频、`durMax`、`resolutions`）→ 改对应 `families.<族>` 的字段，热重载即生效；
+  - 加新模型族（如新的 `xxx` AIR）→ 加 `families.<族>`（`airPrefixes` + 上限 + 开关 + 可选 `dimsTable`）和 `models[]` 一条。
+  - `dimsTable` = 某些模型只接受固定 `resolution × ratio` 像素对（如 kling）时填，给了它就走查表不再自由缩放。
+  - `defaultResolution` = 该族未指定 `resolution` 时的默认档。
+- 校验规则（`buildConfig`）：模型 `air` 必须匹配其 `family.airPrefixes` 之一；`images/videos/audios` 必须都是数字；`resolutions` 非空数组；别名不得冲突；`defaultModel` 必须在 `models` 中。
+
+```jsonc
+// models.json 关键字段
+{
+  "defaultModel": "seedance-2-5",
+  "families": {
+    "happywan": {
+      "airPrefixes": ["alibaba:happywan@"],
+      "images": 50, "videos": 0, "audios": 10,       // videos=0 → 参考视频/edit/extend 一律 400
+      "durMin": 2, "durMax": 45,
+      "resolutions": ["480p", "720p", "1080p"],
+      "defaultResolution": "720p",
+      "audioSetting": false, "operation": false,
+      "refVideos": false, "refAudios": true
+    }
+  },
+  "models": [
+    { "id": "happywan@0", "name": "HappyWan", "air": "alibaba:happywan@0",
+      "aliases": ["alibaba:happywan@0"], "family": "happywan", "note": "...", "panel": true }
+  ]
+}
+```
 
 ## 快速开始
 
@@ -60,6 +99,8 @@ push 到 `main` 触发 `.github/workflows/docker.yml`：构建镜像并推到 `g
 echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-username> --password-stdin
 docker compose pull && docker compose up -d
 ```
+
+`docker-compose.yml` 已把宿主机 `./models.json` 只读挂到容器 `/app/models.json`：**改完 `models.json` 直接热重载**（不用 pull/rebuild）；若宿主机没有该文件则用镜像内置那份。新增模型/改能力只改这一份 json。
 
 若 ghcr.io 仓库为私有，拉镜像需 `read:packages` 权限的 token；公开则免登录。
 
