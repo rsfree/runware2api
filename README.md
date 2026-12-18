@@ -22,7 +22,7 @@
 - 路径：默认同目录 `models.json`（容器内 `/app/models.json`）；可用 `MODELS_CONFIG` 环境变量覆盖。
 - **热重载**：每次请求按文件 mtime 判断，改了 `models.json` 下一个请求即生效（不用重启/重建）。
   - 改成合法配置 → 立即生效；
-  - 改成非法配置（未知 family / air 前缀不匹配 / 别名冲突）→ **保留上一份好配置继续服务**，错误记在 `/health` 的 `config.lastLoadError`；下次改对即恢复。
+  - 改成非法配置（未知 family / air 前缀不匹配 / 别名冲突）→ **保留上一份好配置继续服务**，错误记在 `/panel/api/models` 的 `config.lastLoadError`（`/health` 的 `models`/`defaultModel` 仍为上一份好配置）；下次改对即恢复。
   - 启动时配置非法 → **拒绝启动**（exit 1），不会带病监听。
 - 改能力/加模型的动作 = 改这个文件：
   - 改单个模型能力（如 `videos: 0` 关视频生视频、`durMax`、`resolutions`）→ 改对应 `families.<族>` 的字段，热重载即生效；
